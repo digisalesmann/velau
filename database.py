@@ -688,16 +688,34 @@ def disable_totp(username: str):
 def get_all_users_with_tokens() -> list[dict]:
     """Return all users who have connected a Deriv account, with their
     current circuit-breaker state (defaults to not-broken if no risk-state
-    row exists yet)."""
+    row exists yet) and has_access: whether they may open new trades (an
+    active subscription, or an admin). Users without access still appear so
+    their already-open positions keep being managed."""
     default = "FALSE" if _USE_POSTGRES else "0"
-    return fetchall(f"""
+    now = "NOW()" if _USE_POSTGRES else "datetime('now')"
+    admin = "COALESCE(u.is_admin, FALSE)" if _USE_POSTGRES else "COALESCE(u.is_admin, 0) = 1"
+    rows = fetchall(f"""
         SELECT u.username, u.deriv_token, u.deriv_account, u.bot_enabled,
                u.trade_account_type,
-               COALESCE(s.circuit_broken, {default}) AS circuit_broken
+               COALESCE(s.circuit_broken, {default}) AS circuit_broken,
+               ({admin} OR EXISTS (
+                   SELECT 1 FROM subscriptions sub
+                   WHERE sub.username = u.username
+                     AND sub.status = 'active'
+                     AND (sub.expires_at IS NULL OR sub.expires_at > {now})
+               )) AS has_access
         FROM users u
         LEFT JOIN user_risk_state s ON s.username = u.username
         WHERE u.deriv_token IS NOT NULL AND u.deriv_token != ''
     """)
+    for r in rows:
+        r["has_access"] = bool(r.get("has_access"))
+    return rows
+
+
+def user_has_access(username: str) -> bool:
+    """Active subscription or admin: may use the bot and premium features."""
+    return is_admin(username) or get_active_subscription(username) is not None
 
 def set_trade_account_type(username: str, account_type: str):
     """account_type must be 'demo' or 'real' — validated by the caller."""

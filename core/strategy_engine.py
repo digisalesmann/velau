@@ -955,6 +955,7 @@ class XAUMasterStrategy:
                 eligible = [
                     u for u in all_users
                     if u.get("bot_enabled", True) and not u.get("circuit_broken", False)
+                    and u.get("has_access", True)
                 ]
                 if not eligible:
                     logger.info(

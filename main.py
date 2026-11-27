@@ -247,6 +247,7 @@ class DashboardResponse(BaseModel):
     global_bot_enabled:  bool = True
     user_bot_enabled:    bool = True
     is_admin:            bool = False
+    subscription_active: bool = False
     min_balance:         float = MIN_TREND_BALANCE
     recommended_balance: float = RECOMMENDED_TREND_BALANCE
 
@@ -337,12 +338,24 @@ def unregister_fcm(req: FCMTokenRequest, user=Depends(get_current_user)):
     return {"status": "unregistered"}
 
 
+def _require_subscription(user=Depends(get_current_user)):
+    """Premium features: active subscription or admin. 402 otherwise, with
+    X-Subscription-Required so the app shows its upgrade sheet."""
+    if not db.user_has_access(user.username):
+        raise HTTPException(
+            status_code=402,
+            detail="An active subscription is required for this feature.",
+            headers={"X-Subscription-Required": "1"},
+        )
+    return user
+
+
 # ── Deriv connection management ────────────────────────────────────────────────
 
 @app.post("/deriv/connect")
 async def connect_deriv(
     req: DerivConnectRequest,
-    user=Depends(get_current_user)
+    user=Depends(_require_subscription)
 ):
     """
     Connect a user's personal Deriv API token.
@@ -462,7 +475,7 @@ def get_bot_status(user=Depends(get_current_user)):
     }
 
 @app.post("/bot/my-toggle")
-def toggle_my_bot(user=Depends(get_current_user)):
+def toggle_my_bot(user=Depends(_require_subscription)):
     me = db.get_user(user.username) or {}
     new_val = not bool(me.get("bot_enabled", True))
     db.set_user_bot_enabled(user.username, new_val)
@@ -596,7 +609,7 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
     Deriv is unreachable and nothing is cached.
     """
     # Independent reads, run concurrently: each is a round trip to the DB.
-    (market_bias, deriv_token, profile, risk, is_admin, global_enabled, trade_open) = await asyncio.gather(
+    (market_bias, deriv_token, profile, risk, is_admin, global_enabled, trade_open, active_sub) = await asyncio.gather(
         asyncio.to_thread(db.get_latest_bias, username=user.username),
         asyncio.to_thread(db.get_deriv_token, user.username),
         asyncio.to_thread(db.get_user, user.username),
@@ -604,10 +617,12 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
         asyncio.to_thread(db.is_admin, user.username),
         asyncio.to_thread(db.get_global_bot_enabled),
         asyncio.to_thread(_user_trade_open, user.username),
+        asyncio.to_thread(db.get_active_subscription, user.username),
     )
     profile = profile or {}
+    has_access       = bool(is_admin or active_sub)
     user_enabled     = bool(profile.get("bot_enabled", True))
-    effective_active = trading_bot.is_running and global_enabled and user_enabled
+    effective_active = trading_bot.is_running and global_enabled and user_enabled and has_access
 
     stats = {"balance": 0.0, "currency": "USD", "account_id": None, "win_rate": 0.0,
              "total_trades": 0, "trades_today": 0, "daily_pnl": 0.0, "pnl_percent": 0.0}
@@ -650,6 +665,7 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
         global_bot_enabled=global_enabled,
         user_bot_enabled=user_enabled,
         is_admin=is_admin,
+        subscription_active=has_access,
     )
 
 
@@ -870,7 +886,7 @@ def _signals_for_user(rows: list[dict], positions_by_bar: dict, limit: int) -> l
 
 
 @app.get("/signals")
-def get_signals(user=Depends(get_current_user)):
+def get_signals(user=Depends(_require_subscription)):
     try:
         status = get_session_status()
         rows = db.get_signals(limit=60, username=user.username)
@@ -975,7 +991,7 @@ async def get_candles(req: CandleRequest, user=Depends(get_current_user)):
         await service.close()
 
 @app.post("/trade")
-async def place_trade(req: TradeRequest, user=Depends(get_current_user)):
+async def place_trade(req: TradeRequest, user=Depends(_require_subscription)):
     from brokers.deriv_trading_service import DerivTradingService
     from position_sizing import MAX_STAKE
 

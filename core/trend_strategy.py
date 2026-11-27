@@ -282,7 +282,9 @@ class TrendTrader:
     async def _run_user(self, u, h4, spot, bar_ep, a_now, signals, new_bar, now):
         username = u["username"]
         positions = db.get_open_trend_positions(username)
-        eligible = u.get("bot_enabled", True) and not u.get("circuit_broken", False)
+        # No subscription: no new entries, but open positions are still managed.
+        eligible = (u.get("bot_enabled", True) and not u.get("circuit_broken", False)
+                    and u.get("has_access", True))
         want_entries = new_bar and eligible and any(signals.values())
         if not positions and not want_entries:
             return
