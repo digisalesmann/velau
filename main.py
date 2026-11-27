@@ -435,7 +435,7 @@ async def deriv_status(user=Depends(get_current_user)):
             "connected":  True,
             "account_id": info.get("account_id"),
             "balance":    effective_balance(me, info.get("account_id"),
-                                            float(info.get("balance") or 0)),
+                                            float(info.get("balance") or 0), info.get("account_type")),
             "currency":   info.get("currency", "USD"),
             "trade_account_type": me.get("trade_account_type") or "real",
         }
@@ -601,6 +601,7 @@ async def _fetch_dashboard_stats(username: str, deriv_token: str, account_type: 
         "balance": balance,
         "currency": account_info.get("currency", "USD"),
         "account_id": account_info.get("account_id"),
+        "account_type": account_info.get("account_type"),
         "win_rate": round(wins / total_trades * 100, 1) if total_trades > 0 else 0.0,
         "total_trades": total_trades,
         "trades_today": trades_today,
@@ -664,7 +665,7 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
     balance, currency, account_id = stats["balance"], stats["currency"], stats["account_id"]
     # Demo practice balance (practice.py): what the bot sizes demo trades on.
     from practice import practice_balance
-    practice = practice_balance(profile, account_id, float(balance or 0))
+    practice = practice_balance(profile, account_id, float(balance or 0), stats.get("account_type"))
     if practice is not None:
         balance = practice
     win_rate, total_trades = stats["win_rate"], stats["total_trades"]
@@ -1144,7 +1145,8 @@ async def set_risk_settings(req: RiskSettingsRequest, user=Depends(_require_subs
             from practice import effective_balance
             me = await asyncio.to_thread(db.get_user, user.username) or {}
             info = await svc.get_account_info()
-            balance = effective_balance(me, info.get("account_id"), float(info.get("balance", 0) or 0))
+            balance = effective_balance(me, info.get("account_id"), float(info.get("balance", 0) or 0),
+                                        info.get("account_type"))
         except Exception:
             raise HTTPException(status_code=503, detail="Couldn't check your balance with Deriv. Try again shortly.")
         finally:
@@ -1204,7 +1206,7 @@ async def set_practice_balance(req: PracticeBalanceRequest, user=Depends(get_cur
         raise HTTPException(status_code=503, detail="Couldn't reach your Deriv demo account. Try again shortly.")
     finally:
         await svc.close()
-    if not pr.is_virtual(info.get("account_id")):
+    if not pr.is_virtual(info.get("account_id"), info.get("account_type")):
         raise HTTPException(status_code=400, detail="Couldn't find a Deriv demo account on this connection.")
     anchor = float(info.get("balance") or 0)
     await asyncio.to_thread(db.set_practice_balance, user.username, amount, anchor)

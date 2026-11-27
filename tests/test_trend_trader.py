@@ -337,3 +337,23 @@ def test_practice_balance_never_applies_to_a_real_account(monkeypatch):
     u = {**USER, "trade_account_type": "demo", "practice_balance": 10_000.0, "practice_anchor": 10_000.0}
     asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
     assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(812 * 0.01 / 4, 2)}
+
+
+def test_new_api_demo_account_uses_practice_balance(monkeypatch):
+    async def info(self):
+        return {"balance": 10_000.0, "account_id": "DOT94957369", "account_type": "demo"}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", info)
+    trader, strat, db = _setup(_h4_frame())
+    u = {**USER, "practice_balance": 300.0, "practice_anchor": 10_000.0}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(300 * 0.01 / 4, 2)}
+
+
+def test_real_labelled_account_ignores_practice_balance(monkeypatch):
+    async def info(self):
+        return {"balance": 812.0, "account_id": "VRTC999", "account_type": "real"}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", info)
+    trader, strat, db = _setup(_h4_frame())
+    u = {**USER, "practice_balance": 10_000.0, "practice_anchor": 10_000.0}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(812 * 0.01 / 4, 2)}

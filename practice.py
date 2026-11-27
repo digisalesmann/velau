@@ -12,10 +12,12 @@ i.e. the chosen amount plus every gain or loss since, with no separate
 ledger. It is used for sizing, the daily loss limit and display, and ONLY
 on a Deriv virtual account.
 
-Decided by the ACTUAL account Deriv connected (its id starts with "VRT"), not
-by the user's demo/real setting: when a token has no demo account the
-connection falls back to the real one (brokers/deriv_ws.py), and applying a
-practice amount there would size real-money trades on a made-up balance.
+Decided by the ACTUAL account Deriv connected, not by the user's demo/real
+setting: when a token has no demo account the connection falls back to the
+real one (brokers/deriv_ws.py), and applying a practice amount there would
+size real-money trades on a made-up balance. "Virtual" means Deriv labels the
+connected account "demo" (new API ids look like DOT94957369), or, for older
+accounts, its id starts with "VRT".
 """
 
 PRACTICE_MIN = 100.0
@@ -23,14 +25,17 @@ PRACTICE_MAX = 10_000.0
 PRACTICE_PRESETS = (300.0, 500.0, 1_000.0, 5_000.0)
 
 
-def is_virtual(account_id: str | None) -> bool:
+def is_virtual(account_id: str | None, account_type: str | None = None) -> bool:
+    if account_type is not None:
+        return account_type == "demo"          # Deriv's own label wins
     return str(account_id or "").upper().startswith("VRT")
 
 
-def practice_balance(user: dict | None, account_id: str | None, deriv_balance: float) -> float | None:
+def practice_balance(user: dict | None, account_id: str | None, deriv_balance: float,
+                     account_type: str | None = None) -> float | None:
     """The practice balance, or None when it doesn't apply (not a Deriv
     virtual account, or no practice amount set)."""
-    if not user or not is_virtual(account_id):
+    if not user or not is_virtual(account_id, account_type):
         return None
     amount, anchor = user.get("practice_balance"), user.get("practice_anchor")
     if amount is None or anchor is None:
@@ -38,7 +43,8 @@ def practice_balance(user: dict | None, account_id: str | None, deriv_balance: f
     return round(max(0.0, float(amount) + float(deriv_balance) - float(anchor)), 2)
 
 
-def effective_balance(user: dict | None, account_id: str | None, deriv_balance: float) -> float:
+def effective_balance(user: dict | None, account_id: str | None, deriv_balance: float,
+                      account_type: str | None = None) -> float:
     """What the bot and the app treat as the balance."""
-    pb = practice_balance(user, account_id, deriv_balance)
+    pb = practice_balance(user, account_id, deriv_balance, account_type)
     return pb if pb is not None else float(deriv_balance)

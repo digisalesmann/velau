@@ -58,6 +58,9 @@ class DerivTradingService:
             "balance":    data.get("balance", 0.0),
             "currency":   data.get("currency", "USD"),
             "account_id": data.get("loginid"),
+            # Deriv's own label for the connected account ("demo" or "real"),
+            # from the accounts list the connection chose it from.
+            "account_type": (getattr(self.ws, "account_info", None) or {}).get("account_type"),
         }
 
     # ── MARKET DATA ────────────────────────────────────────────────────────────

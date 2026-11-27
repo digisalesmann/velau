@@ -410,7 +410,7 @@ class TrendTrader:
             # Demo accounts can use a chosen practice balance (practice.py);
             # real accounts always use the real Deriv balance.
             balance = effective_balance(u, info.get("account_id"),
-                                        float(info.get("balance", 0.0)))
+                                        float(info.get("balance", 0.0)), info.get("account_type"))
             # Stamp the day's opening balance on ANY day the bot touches this
             # account (no-op once set). Trend positions often close days after
             # they open; stamping only on entry days would leave exit-only days

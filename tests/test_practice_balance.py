@@ -88,3 +88,29 @@ def test_refuses_when_connection_is_not_a_demo_account(user):
     FakeSvc.info = {"balance": 812.5, "account_id": "CR777"}   # token has no demo: fell back to real
     r = client.post("/settings/practice-balance", json={"amount": 300}, headers=h)
     assert r.status_code == 400 and db.get_user(u)["practice_balance"] is None
+
+
+# ── Deriv's new API: demo ids look like DOT94957369 ──────────────────────────
+
+def test_new_api_demo_account_is_recognised_by_its_label():
+    assert pr.practice_balance(PRACTICE, "DOT94957369", 10_000.0, "demo") == 300.0
+
+
+def test_label_real_always_wins():
+    # Whatever the id looks like, an account Deriv labels "real" never gets it.
+    assert pr.practice_balance(PRACTICE, "VRTC123", 10_000.0, "real") is None
+    assert pr.practice_balance(PRACTICE, "DOT94957369", 10_000.0, "real") is None
+
+
+def test_set_works_on_a_new_api_demo_account(user):
+    u, h = user
+    FakeSvc.info = {"balance": 10_000.0, "account_id": "DOT94957369", "account_type": "demo"}
+    r = client.post("/settings/practice-balance", json={"amount": 300}, headers=h)
+    assert r.status_code == 200, r.text
+    assert db.get_user(u)["practice_balance"] == 300.0
+
+
+def test_set_refused_on_a_real_labelled_account(user):
+    u, h = user
+    FakeSvc.info = {"balance": 812.5, "account_id": "CR777", "account_type": "real"}
+    assert client.post("/settings/practice-balance", json={"amount": 300}, headers=h).status_code == 400
