@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import json
 import uuid
 import base64
@@ -26,7 +27,8 @@ from user_models import User, router as users_router, get_current_user
 from rate_limit import twofa_limiter
 from news.news_pipeline import get_news_and_sentiment
 from core.strategy_engine import XAUMasterStrategy, get_session_status
-from position_sizing import MIN_TREND_BALANCE, RECOMMENDED_TREND_BALANCE
+from position_sizing import (MIN_TREND_BALANCE, RECOMMENDED_TREND_BALANCE, effective_risk_pct,
+                             effective_daily_loss_pct)
 import database as db
 import deriv_cache
 from core import notifications as notif
@@ -249,6 +251,9 @@ class DashboardResponse(BaseModel):
     user_bot_enabled:    bool = True
     is_admin:            bool = False
     subscription_active: bool = False
+    risk_pct:            float = 1.0    # the user's risk per signal, % (Settings > Risk)
+    daily_loss_pct:      float = 3.0
+    practice_active:     bool = False   # balance is the demo practice balance
     min_balance:         float = MIN_TREND_BALANCE
     recommended_balance: float = RECOMMENDED_TREND_BALANCE
 
@@ -425,10 +430,12 @@ async def deriv_status(user=Depends(get_current_user)):
     try:
         await service.authenticate()
         info = await service.get_account_info()
+        from practice import effective_balance
         return {
             "connected":  True,
             "account_id": info.get("account_id"),
-            "balance":    info.get("balance"),
+            "balance":    effective_balance(me, info.get("account_id"),
+                                            float(info.get("balance") or 0)),
             "currency":   info.get("currency", "USD"),
             "trade_account_type": me.get("trade_account_type") or "real",
         }
@@ -602,6 +609,22 @@ async def _fetch_dashboard_stats(username: str, deriv_token: str, account_type: 
     }
 
 
+_TREND_NAMES = {1: "Uptrend", -1: "Downtrend", 0: "Mixed"}
+_BIAS_TO_TREND = {"bullish": "Uptrend", "bearish": "Downtrend"}
+
+
+def _current_trend(username: str) -> str:
+    """The trend the bot trades on: its live daily regime (price vs the 50-
+    and 200-day averages). Before the first cycle after a restart, the regime
+    saved with the newest signal. This is the one trend shown everywhere;
+    news sentiment is a separate thing."""
+    snap = getattr(getattr(trading_bot, "_trend", None), "snapshot", None)
+    if snap and snap.get("regime") in _TREND_NAMES:
+        return _TREND_NAMES[snap["regime"]]
+    bias = (db.get_latest_bias(username=username) or "").strip().lower()
+    return _BIAS_TO_TREND.get(bias, "Mixed")
+
+
 @app.get("/dashboard", response_model=DashboardResponse)
 async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
     """
@@ -611,7 +634,7 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
     """
     # Independent reads, run concurrently: each is a round trip to the DB.
     (market_bias, deriv_token, profile, risk, is_admin, global_enabled, trade_open, active_sub) = await asyncio.gather(
-        asyncio.to_thread(db.get_latest_bias, username=user.username),
+        asyncio.to_thread(_current_trend, user.username),
         asyncio.to_thread(db.get_deriv_token, user.username),
         asyncio.to_thread(db.get_user, user.username),
         asyncio.to_thread(db.get_user_risk_state, user.username),
@@ -639,8 +662,15 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
         except Exception as e:
             logger.warning(f"Dashboard: Deriv fetch failed for {user.username}: {e}")
     balance, currency, account_id = stats["balance"], stats["currency"], stats["account_id"]
+    # Demo practice balance (practice.py): what the bot sizes demo trades on.
+    from practice import practice_balance
+    practice = practice_balance(profile, account_id, float(balance or 0))
+    if practice is not None:
+        balance = practice
     win_rate, total_trades = stats["win_rate"], stats["total_trades"]
     trades_today, daily_pnl, pnl_percent = stats["trades_today"], stats["daily_pnl"], stats["pnl_percent"]
+    if practice is not None:
+        pnl_percent = (daily_pnl / balance * 100) if balance > 0 else 0.0
 
     session = get_session_status()
     return DashboardResponse(
@@ -667,6 +697,12 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
         user_bot_enabled=user_enabled,
         is_admin=is_admin,
         subscription_active=has_access,
+        # What the next trade would use. Without a connected balance there's
+        # nothing to cap against, so show the user's own setting.
+        risk_pct=effective_risk_pct(profile.get("risk_pct"),
+                                    balance if deriv_token else float("inf")),
+        daily_loss_pct=effective_daily_loss_pct(profile.get("daily_loss_pct")),
+        practice_active=practice is not None,
     )
 
 
@@ -901,13 +937,64 @@ def _signals_for_user(rows: list[dict], positions_by_bar: dict, limit: int) -> l
     return out
 
 
+def _signal_analysis(sig: dict, trader, positions_by_bar: dict, spot: float | None) -> dict | None:
+    """The numbers behind one trend signal for the app's detail screen: the
+    bar's close, the breakout/breakdown levels it was judged against, the
+    regime averages, ATR and stops (from the candles in memory, falling back
+    to what was saved with the signal), the move since, and this user's
+    trades from it."""
+    from core.trend_strategy import describe_bar
+    bar = _signal_bar(sig)
+    if bar is None:
+        return None
+    detail = None
+    if trader is not None and trader.h4 is not None and trader.daily is not None:
+        try:
+            detail = describe_bar(trader.h4, trader.daily, bar)
+        except Exception:
+            detail = None
+    if detail is None:
+        try:
+            f = json.loads(sig.get("features_json") or "{}")
+        except Exception:
+            f = {}
+        detail = {k: f.get(k) for k in ("levels", "stops", "atr", "atr_pct", "regime",
+                                         "sma50", "sma200", "daily_close") if f.get(k) is not None}
+        detail.update({"bar_epoch": bar, "bar_close_epoch": bar + 4 * 3600,
+                       "close": float(sig.get("price") or 0)})
+    close = float(detail.get("close") or sig.get("price") or 0)
+    if spot and close:
+        detail["move_since_pct"] = round((spot - close) / close * 100, 2)
+    positions = positions_by_bar.get(bar, [])
+    if positions:
+        closed = [p for p in positions if p.get("status") != "open"]
+        detail["trades"] = {
+            "opened":     len(positions),
+            "open":       len(positions) - len(closed),
+            "closed":     len(closed),
+            "closed_pnl": round(sum(float(p.get("pnl") or 0) for p in closed), 2),
+            "stake":      round(sum(float(p.get("stake") or 0) for p in positions), 2),
+            "entry":      round(float(positions[0].get("entry_price") or 0), 2),
+        }
+    return detail
+
+
 @app.get("/signals")
 def get_signals(user=Depends(_require_subscription)):
     try:
         status = get_session_status()
         rows = db.get_signals(limit=60, username=user.username)
+        by_bar = db.get_trend_positions_by_bar(user.username)
+        trader = getattr(trading_bot, "_trend", None)
+        market = getattr(trader, "snapshot", None)
+        spot = market.get("spot") if market else None
+        signals = _signals_for_user(rows, by_bar, 30)
+        for s in signals:
+            if _signal_bar(s) is not None:
+                s["analysis"] = _signal_analysis(s, trader, by_bar, spot)
         return {
-            "signals":         _signals_for_user(rows, db.get_trend_positions_by_bar(user.username), 30),
+            "signals":         signals,
+            "market":          market,
             "in_session":      status["in_session"],
             "session_hours":   status["session_hours"],
             "mins_to_session": status["mins_to_session"],
@@ -1005,6 +1092,189 @@ async def get_candles(req: CandleRequest, user=Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         await service.close()
+
+class RiskSettingsRequest(BaseModel):
+    risk_pct: float
+    daily_loss_pct: float
+    acknowledged: bool = False   # the user ticked "I understand the risks"
+
+
+@app.get("/settings/risk")
+def get_risk_settings(user=Depends(_require_subscription)):
+    """The user's risk settings, the allowed options and the bot defaults."""
+    import position_sizing as ps
+    s = db.get_user_risk_settings(user.username)
+    return {
+        "risk_pct":        float(s["risk_pct"]) if s["risk_pct"] is not None else ps.DEFAULT_RISK_PCT,
+        "daily_loss_pct":  ps.effective_daily_loss_pct(s["daily_loss_pct"]),
+        "is_default":      s["risk_pct"] is None and s["daily_loss_pct"] is None,
+        "risk_options":    list(ps.RISK_PCT_OPTIONS),
+        "daily_loss_options": list(ps.DAILY_LOSS_PCT_OPTIONS),
+        "default_risk_pct":   ps.DEFAULT_RISK_PCT,
+        "default_daily_loss_pct": ps.DEFAULT_DAILY_LOSS_PCT,
+        "high_risk_threshold_pct": ps.HIGH_RISK_THRESHOLD_PCT,
+        "high_risk_min_balance":   ps.HIGH_RISK_MIN_BALANCE,
+    }
+
+
+@app.post("/settings/risk")
+async def set_risk_settings(req: RiskSettingsRequest, user=Depends(_require_subscription)):
+    """Save the user's risk per signal and daily loss limit. Anything above
+    the defaults needs an explicit acknowledgement; above 2% risk also needs a
+    balance of at least $500 (checked live, and again on every trade)."""
+    import position_sizing as ps
+    risk = round(float(req.risk_pct), 2)
+    daily = round(float(req.daily_loss_pct), 1)
+    if risk not in ps.RISK_PCT_OPTIONS:
+        raise HTTPException(status_code=400, detail="Risk per signal must be 1% to 3%, in 0.25% steps.")
+    if daily not in ps.DAILY_LOSS_PCT_OPTIONS:
+        raise HTTPException(status_code=400, detail="Daily loss limit must be 3.0% to 3.5%, in 0.1% steps.")
+    raising = risk > ps.DEFAULT_RISK_PCT or daily > ps.DEFAULT_DAILY_LOSS_PCT
+    if raising and not req.acknowledged:
+        raise HTTPException(status_code=400, detail="Please confirm you understand the risks first.")
+    if risk > ps.HIGH_RISK_THRESHOLD_PCT:
+        from brokers.deriv_trading_service import DerivTradingService
+        try:
+            token, account_type = await asyncio.to_thread(_get_user_deriv_context, user.username)
+        except HTTPException:
+            raise HTTPException(status_code=400, detail="Connect your Deriv account before choosing more than 2%.")
+        svc = DerivTradingService(token=token, account_type=account_type, max_retries=1)
+        try:
+            await svc.authenticate()
+            from practice import effective_balance
+            me = await asyncio.to_thread(db.get_user, user.username) or {}
+            info = await svc.get_account_info()
+            balance = effective_balance(me, info.get("account_id"), float(info.get("balance", 0) or 0))
+        except Exception:
+            raise HTTPException(status_code=503, detail="Couldn't check your balance with Deriv. Try again shortly.")
+        finally:
+            await svc.close()
+        if balance < ps.HIGH_RISK_MIN_BALANCE:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Risk above 2% needs a balance of at least ${ps.HIGH_RISK_MIN_BALANCE:,.0f}.",
+            )
+    # Back to the defaults is stored as "not set", so a future change of the
+    # bot default reaches everyone who never chose their own.
+    store_risk = None if risk == ps.DEFAULT_RISK_PCT else risk
+    store_daily = None if daily == ps.DEFAULT_DAILY_LOSS_PCT else daily
+    await asyncio.to_thread(db.set_user_risk_settings, user.username, store_risk, store_daily)
+    logger.info(f"⚖️  [{user.username}] risk settings: {risk}% per signal, {daily}% daily limit")
+    return {"risk_pct": risk, "daily_loss_pct": daily}
+
+
+class PracticeBalanceRequest(BaseModel):
+    amount: Optional[float] = None   # None = use Deriv's real demo balance
+
+
+@app.get("/settings/practice-balance")
+def get_practice_balance(user=Depends(get_current_user)):
+    import practice as pr
+    me = db.get_user(user.username) or {}
+    return {
+        "amount":       me.get("practice_balance"),
+        "active":       (me.get("trade_account_type") or "real") == "demo",
+        "min":          pr.PRACTICE_MIN,
+        "max":          pr.PRACTICE_MAX,
+        "presets":      list(pr.PRACTICE_PRESETS),
+    }
+
+
+@app.post("/settings/practice-balance")
+async def set_practice_balance(req: PracticeBalanceRequest, user=Depends(get_current_user)):
+    """Set (or clear) the demo practice balance. Snapshots the real Deriv demo
+    balance now, so later gains and losses carry over (see practice.py)."""
+    import practice as pr
+    from brokers.deriv_trading_service import DerivTradingService
+    if req.amount is None:
+        await asyncio.to_thread(db.set_practice_balance, user.username, None, None)
+        return {"amount": None}
+    amount = round(float(req.amount), 2)
+    if not pr.PRACTICE_MIN <= amount <= pr.PRACTICE_MAX:
+        raise HTTPException(status_code=400,
+                            detail=f"Choose an amount from ${pr.PRACTICE_MIN:,.0f} to ${pr.PRACTICE_MAX:,.0f}.")
+    token = await asyncio.to_thread(db.get_deriv_token, user.username)
+    if not token:
+        raise HTTPException(status_code=400, detail="Connect your Deriv account first.")
+    svc = DerivTradingService(token=token, account_type="demo", max_retries=1)
+    try:
+        await svc.authenticate()
+        info = await svc.get_account_info()
+    except Exception:
+        raise HTTPException(status_code=503, detail="Couldn't reach your Deriv demo account. Try again shortly.")
+    finally:
+        await svc.close()
+    if not pr.is_virtual(info.get("account_id")):
+        raise HTTPException(status_code=400, detail="Couldn't find a Deriv demo account on this connection.")
+    anchor = float(info.get("balance") or 0)
+    await asyncio.to_thread(db.set_practice_balance, user.username, amount, anchor)
+    logger.info(f"🧪 [{user.username}] practice balance ${amount:,.2f} (demo anchor ${anchor:,.2f})")
+    return {"amount": amount}
+
+
+class CloseTradeRequest(BaseModel):
+    contract_id: str
+
+
+@app.post("/trade/close")
+async def close_trade(req: CloseTradeRequest, user=Depends(get_current_user)):
+    """Close one of the user's open trades at market, from the app.
+
+    Works without an active subscription: someone whose plan lapsed must still
+    be able to exit. The user's own Deriv token is used, so only contracts on
+    their own account can be found or sold. A bot position is recorded and
+    settled exactly like a bot exit (daily loss limit, streaks, notification),
+    with exit reason 'manual'."""
+    from brokers.deriv_trading_service import DerivTradingService
+    from core.trend_strategy import TREND_MAX_CONSECUTIVE_LOSSES
+    from position_sizing import effective_daily_loss_pct
+
+    cid = re.sub(r"\D", "", req.contract_id or "")
+    if not cid:
+        raise HTTPException(status_code=400, detail="Invalid contract.")
+    token, account_type = await asyncio.to_thread(_get_user_deriv_context, user.username)
+    svc = DerivTradingService(token=token, account_type=account_type, max_retries=1)
+    try:
+        await svc.authenticate()
+        try:
+            poc = await svc.get_contract(cid)
+        except Exception:
+            poc = None
+        if not poc or not poc.get("contract_id"):
+            raise HTTPException(status_code=404, detail="Trade not found on your Deriv account.")
+        if poc.get("is_sold") in (1, True, "1") or poc.get("status") in ("won", "lost", "sold"):
+            raise HTTPException(status_code=409, detail="This trade has already closed.")
+        if not poc.get("is_valid_to_sell", 1):
+            raise HTTPException(
+                status_code=409,
+                detail=poc.get("validation_error") or "Deriv can't close this trade right now. Try again shortly.",
+            )
+        try:
+            await svc.sell_contract(cid)
+        except Exception as e:
+            msg = str(e)
+            if "market is presently closed" in msg.lower() or "MarketIsClosed" in msg:
+                raise HTTPException(status_code=409, detail="The gold market is closed. You can close this trade when it reopens.")
+            raise HTTPException(status_code=502, detail=f"Deriv didn't close the trade: {msg}")
+        poc = await svc.get_contract(cid)
+    finally:
+        await svc.close()
+
+    profit = float(poc.get("profit", 0) or 0)
+    sold_for = poc.get("sell_price") or poc.get("bid_price")
+    pos = await asyncio.to_thread(db.get_trend_position, cid, user.username)
+    if pos and pos.get("status") == "open":
+        claimed = await asyncio.to_thread(db.close_trend_position, cid, user.username,
+                                          int(time.time()), profit, "manual")
+        if claimed:
+            daily_pct = effective_daily_loss_pct(
+                (await asyncio.to_thread(db.get_user_risk_settings, user.username))["daily_loss_pct"])
+            await trading_bot._settle_contract(cid, profit, user.username,
+                                               TREND_MAX_CONSECUTIVE_LOSSES, daily_pct)
+    logger.info(f"✋ [{user.username}] closed {cid} manually | pnl={profit:+.2f}")
+    return {"closed": True, "contract_id": cid, "profit": round(profit, 2),
+            "sold_for": sold_for}
+
 
 @app.post("/trade")
 async def place_trade(req: TradeRequest, user=Depends(_require_subscription)):

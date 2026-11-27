@@ -279,11 +279,46 @@ TREND_RISK_PCT     = 0.01
 TREND_MAX_RISK_USD = 500.0
 
 
-def trend_risk_amount(balance: float) -> float:
-    """Dollar risk for one trend signal (all 4 sleeves of one side together)."""
+# Per-user settings (Settings > Risk), in percent. NULL in the DB = default.
+# Chosen 2026-11-27 from a backtest of the live strategy 2011-2026 with
+# compounding and the daily limit (see the app's risk_backtest table):
+# 1% -> worst drawdown -12.9%; 2% -> -24.4%; 3% -> -32.5%. Above 3% the extra
+# return is small for drawdowns approaching half the account, so 3% is the cap.
+DEFAULT_RISK_PCT       = TREND_RISK_PCT * 100   # 1.0
+RISK_PCT_OPTIONS       = tuple(round(1.0 + 0.25 * i, 2) for i in range(9))  # 1.00 .. 3.00
+DEFAULT_DAILY_LOSS_PCT = 3.0
+DAILY_LOSS_PCT_OPTIONS = tuple(round(3.0 + 0.1 * i, 1) for i in range(6))   # 3.0 .. 3.5
+# Risk above this needs a balance of at least HIGH_RISK_MIN_BALANCE, checked
+# when the setting is saved and again on every trade.
+HIGH_RISK_THRESHOLD_PCT = 2.0
+HIGH_RISK_MIN_BALANCE   = 500.0
+
+
+def effective_risk_pct(user_pct: float | None, balance: float) -> float:
+    """The risk % actually used for a trade: the user's setting if it's a
+    valid option, else the default; above HIGH_RISK_THRESHOLD_PCT only while
+    the balance is at least HIGH_RISK_MIN_BALANCE (otherwise capped there)."""
+    pct = DEFAULT_RISK_PCT
+    if user_pct is not None and round(float(user_pct), 2) in RISK_PCT_OPTIONS:
+        pct = round(float(user_pct), 2)
+    if pct > HIGH_RISK_THRESHOLD_PCT and balance < HIGH_RISK_MIN_BALANCE:
+        pct = HIGH_RISK_THRESHOLD_PCT
+    return pct
+
+
+def effective_daily_loss_pct(user_pct: float | None) -> float:
+    if user_pct is not None and round(float(user_pct), 1) in DAILY_LOSS_PCT_OPTIONS:
+        return round(float(user_pct), 1)
+    return DEFAULT_DAILY_LOSS_PCT
+
+
+def trend_risk_amount(balance: float, risk_pct: float | None = None) -> float:
+    """Dollar risk for one trend signal (all 4 sleeves of one side together).
+    risk_pct is in percent (e.g. 1.5); None means the default 1%."""
     if balance <= 0:
         return 0.0
-    return round(min(balance * TREND_RISK_PCT, TREND_MAX_RISK_USD), 2)
+    frac = (risk_pct if risk_pct is not None else DEFAULT_RISK_PCT) / 100
+    return round(min(balance * frac, TREND_MAX_RISK_USD), 2)
 
 
 def _round_stake(amount: float) -> float:

@@ -192,6 +192,14 @@ def init_db():
                 ("risk_tolerance",      "TEXT DEFAULT NULL"),
                 ("capital_range",       "TEXT DEFAULT NULL"),
                 ("survey_completed_at", "TIMESTAMP DEFAULT NULL"),
+                # Per-user risk settings; NULL means the bot default.
+                ("risk_pct",            "REAL DEFAULT NULL"),
+                ("daily_loss_pct",      "REAL DEFAULT NULL"),
+                ("risk_ack_at",         "TIMESTAMP DEFAULT NULL"),
+                # Demo practice balance: the amount chosen, and the real Deriv
+                # demo balance at that moment (see practice.py).
+                ("practice_balance",    "REAL DEFAULT NULL"),
+                ("practice_anchor",     "REAL DEFAULT NULL"),
             ]:
                 try:
                     cur.execute("SAVEPOINT add_col")
@@ -483,6 +491,11 @@ def init_db():
                 ("risk_tolerance",      "TEXT DEFAULT NULL"),
                 ("capital_range",       "TEXT DEFAULT NULL"),
                 ("survey_completed_at", "DATETIME DEFAULT NULL"),
+                ("risk_pct",            "REAL DEFAULT NULL"),
+                ("daily_loss_pct",      "REAL DEFAULT NULL"),
+                ("risk_ack_at",         "DATETIME DEFAULT NULL"),
+                ("practice_balance",    "REAL DEFAULT NULL"),
+                ("practice_anchor",     "REAL DEFAULT NULL"),
             ]:
                 _add_col(cur, "users", col, defn)
             for col, defn in [
@@ -701,7 +714,8 @@ def get_all_users_with_tokens() -> list[dict]:
     admin = "COALESCE(u.is_admin, FALSE)" if _USE_POSTGRES else "COALESCE(u.is_admin, 0) = 1"
     rows = fetchall(f"""
         SELECT u.username, u.deriv_token, u.deriv_account, u.bot_enabled,
-               u.trade_account_type,
+               u.trade_account_type, u.risk_pct, u.daily_loss_pct,
+               u.practice_balance, u.practice_anchor,
                COALESCE(s.circuit_broken, {default}) AS circuit_broken,
                ({admin} OR EXISTS (
                    SELECT 1 FROM subscriptions sub
@@ -721,6 +735,30 @@ def get_all_users_with_tokens() -> list[dict]:
 def user_has_access(username: str) -> bool:
     """Active subscription or admin: may use the bot and premium features."""
     return is_admin(username) or get_active_subscription(username) is not None
+
+def get_user_risk_settings(username: str) -> dict:
+    """The user's own risk % per signal and daily loss limit %, as stored
+    (None = not set, use the bot default)."""
+    row = fetchone("SELECT risk_pct, daily_loss_pct, risk_ack_at FROM users WHERE username = ?",
+                   (username,)) or {}
+    return {"risk_pct": row.get("risk_pct"), "daily_loss_pct": row.get("daily_loss_pct"),
+            "risk_ack_at": row.get("risk_ack_at")}
+
+
+def set_user_risk_settings(username: str, risk_pct: float | None, daily_loss_pct: float | None):
+    """Validated by the caller. Records when the user acknowledged the risk."""
+    now = "NOW()" if _USE_POSTGRES else "CURRENT_TIMESTAMP"
+    execute(
+        f"UPDATE users SET risk_pct = ?, daily_loss_pct = ?, risk_ack_at = {now} WHERE username = ?",
+        (risk_pct, daily_loss_pct, username),
+    )
+
+
+def set_practice_balance(username: str, amount: float | None, anchor: float | None):
+    """amount None clears it (demo trades use Deriv's real demo balance)."""
+    execute("UPDATE users SET practice_balance = ?, practice_anchor = ? WHERE username = ?",
+            (amount, anchor, username))
+
 
 def set_trade_account_type(username: str, account_type: str):
     """account_type must be 'demo' or 'real' — validated by the caller."""
@@ -754,12 +792,24 @@ def get_open_trend_positions(username: str = None) -> list[dict]:
                         (username,))
     return fetchall("SELECT * FROM trend_positions WHERE status = 'open'")
 
-def close_trend_position(contract_id: str, username: str, closed_at: int, pnl: float, exit_reason: str):
-    execute(
-        """UPDATE trend_positions SET status = 'closed', closed_at = ?, pnl = ?, exit_reason = ?
-           WHERE contract_id = ? AND username = ?""",
-        (int(closed_at), float(pnl), exit_reason, str(contract_id), username),
-    )
+def close_trend_position(contract_id: str, username: str, closed_at: int, pnl: float,
+                         exit_reason: str) -> bool:
+    """Marks an open position closed. Returns False if it was already closed:
+    the bot and a manual close from the app can race, and only the one that
+    actually closes it may settle it (else the result would count twice
+    toward the daily loss limit and streaks)."""
+    with get_conn() as (conn, cur):
+        cur.execute(
+            """UPDATE trend_positions SET status = 'closed', closed_at = ?, pnl = ?, exit_reason = ?
+               WHERE contract_id = ? AND username = ? AND status = 'open'""".replace("?", _ph()),
+            (int(closed_at), float(pnl), exit_reason, str(contract_id), username),
+        )
+        return cur.rowcount > 0
+
+
+def get_trend_position(contract_id: str, username: str) -> dict | None:
+    return fetchone("SELECT * FROM trend_positions WHERE contract_id = ? AND username = ?",
+                    (str(contract_id), username))
 
 def set_trend_trail(contract_id: str, username: str, trail_stop: float):
     execute("UPDATE trend_positions SET trail_stop = ? WHERE contract_id = ? AND username = ?",
@@ -1049,7 +1099,8 @@ def get_trend_positions_by_bar(username: str) -> dict[int, list[dict]]:
     whose signal opened them."""
     out: dict[int, list[dict]] = {}
     for r in fetchall(
-        "SELECT sleeve, status, pnl, entry_bar_epoch FROM trend_positions WHERE username = ?",
+        "SELECT sleeve, status, pnl, entry_bar_epoch, entry_price, initial_stop, trail_stop, "
+        "stake, multiplier, opened_at, closed_at, exit_reason FROM trend_positions WHERE username = ?",
         (username,),
     ):
         out.setdefault(int(r["entry_bar_epoch"]), []).append(r)

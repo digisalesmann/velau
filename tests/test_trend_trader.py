@@ -102,7 +102,10 @@ class FakeDB:
                               risk=risk, stake=stake, multiplier=mult, status="open", opened_at=opened)
 
     def close(self, cid, u, closed_at, pnl, reason):
+        if self.rows[cid]["status"] != "open":
+            return False
         self.rows[cid].update(status="closed", closed_at=closed_at, pnl=pnl, exit_reason=reason)
+        return True
 
 
 class FakeStrategy:
@@ -267,3 +270,70 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
             print(f"{name} passed.")
+
+
+
+# ── Per-user risk settings (Settings > Risk) ──────────────────────────────────
+
+def test_user_without_settings_still_risks_1pct():
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [{**USER, "risk_pct": None, "daily_loss_pct": None}]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(1000 * 0.01 / 4, 2)}
+
+
+def test_user_risk_pct_sizes_the_positions():
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [{**USER, "risk_pct": 2.5}]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(1000 * 0.025 / 4, 2)}
+
+
+def test_high_risk_falls_back_to_2pct_below_500(monkeypatch):
+    async def small_balance(self):
+        return {"balance": 450.0}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", small_balance)
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [{**USER, "risk_pct": 3.0}]))
+    assert FakeDeriv.orders, "should still trade, just at 2%"
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(450 * 0.02 / 4, 2)}
+
+
+def test_invalid_stored_risk_uses_default():
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [{**USER, "risk_pct": 9.0}]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(1000 * 0.01 / 4, 2)}
+
+
+def test_user_daily_loss_limit_reaches_settlement():
+    trader, strat, db = _setup(_h4_frame())
+    u = {**USER, "daily_loss_pct": 3.5}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    FakeDeriv.h4 = _h4_frame(spot=3000.0)                      # price collapses: exits
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    assert strat.daily_limits and all(p == 3.5 for p in strat.daily_limits)
+
+
+# ── Demo practice balance ─────────────────────────────────────────────────────
+
+def _with_account(monkeypatch, balance, account_id):
+    async def info(self):
+        return {"balance": balance, "account_id": account_id}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", info)
+
+
+def test_demo_practice_balance_sizes_demo_trades(monkeypatch):
+    _with_account(monkeypatch, 10_000.0, "VRTC123")
+    trader, strat, db = _setup(_h4_frame())
+    u = {**USER, "practice_balance": 300.0, "practice_anchor": 10_000.0}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(300 * 0.01 / 4, 2)}
+    assert db.opening.get("alice") == 300.0          # daily limit measured on it too
+
+
+def test_practice_balance_never_applies_to_a_real_account(monkeypatch):
+    # Setting says demo, but the token had no demo account and Deriv
+    # connected the REAL one: size on the real balance, not the practice one.
+    _with_account(monkeypatch, 812.0, "CR555")
+    trader, strat, db = _setup(_h4_frame())
+    u = {**USER, "trade_account_type": "demo", "practice_balance": 10_000.0, "practice_anchor": 10_000.0}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
+    assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(812 * 0.01 / 4, 2)}

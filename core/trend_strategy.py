@@ -51,8 +51,10 @@ import numpy as np
 import pandas as pd
 
 import database as db
+from practice import effective_balance
 from brokers.deriv_trading_service import DerivTradingService
-from position_sizing import trend_risk_amount, plan_multiplier_trade
+from position_sizing import (trend_risk_amount, plan_multiplier_trade,
+                             effective_risk_pct, effective_daily_loss_pct)
 
 logger = logging.getLogger("TrendStrategy")
 
@@ -149,6 +151,97 @@ def regime(daily: pd.DataFrame, bar_epoch: int) -> int:
     return 0
 
 
+def regime_detail(daily: pd.DataFrame, bar_epoch: int) -> dict | None:
+    """The numbers behind regime(): previous daily close and its 50/200-day
+    averages, as of the 4H bar's day."""
+    day_start = bar_epoch - bar_epoch % GRAN_1D
+    prior = daily[daily["epoch"] < day_start]
+    if len(prior) < REGIME_SMA_DAYS:
+        return None
+    closes = prior["close"].to_numpy()
+    return {
+        "regime":      regime(daily, bar_epoch),
+        "daily_close": round(float(closes[-1]), 2),
+        "sma50":       round(float(closes[-REGIME_FAST_SMA_DAYS:].mean()), 2),
+        "sma200":      round(float(closes[-REGIME_SMA_DAYS:].mean()), 2),
+    }
+
+
+def _levels(highs: np.ndarray, lows: np.ndarray) -> dict:
+    """Breakout (highest high) and breakdown (lowest low) levels over the
+    last 20 and 55 bars of the given window."""
+    return {
+        f"{k}{n}": round(float(fn(a[-n:])), 2)
+        for n in (20, 55)
+        for k, fn, a in (("high", np.max, highs), ("low", np.min, lows))
+    }
+
+
+def describe_bar(h4_closed: pd.DataFrame, daily: pd.DataFrame, bar_epoch: int) -> dict | None:
+    """Everything the strategy looked at when it judged one completed 4H bar:
+    the close, the levels it was compared against (the bars before it), the
+    regime and its averages, ATR, and where the stops would sit. None if the
+    bar isn't in the data or there isn't enough history before it."""
+    idx = h4_closed.index[h4_closed["epoch"] == bar_epoch]
+    if len(idx) == 0:
+        return None
+    i = int(idx[0])
+    if i < max(s["lookback"] for s in SLEEVES):
+        return None
+    close = float(h4_closed["close"].iloc[i])
+    a = float(atr(h4_closed)[i])
+    reg = regime_detail(daily, bar_epoch)
+    side = reg["regime"] if reg else 0
+    stops = {}
+    if side:
+        for sm in sorted({s["stop_mult"] for s in SLEEVES}):
+            d = min(sm * a, MAX_STOP_PCT * close)
+            stops[f"{int(sm)}x"] = round(close - side * d, 2)
+    return {
+        "bar_epoch":       bar_epoch,
+        "bar_close_epoch": bar_epoch + GRAN_4H,
+        "close":           round(close, 2),
+        "atr":             round(a, 2),
+        "atr_pct":         round(a / close * 100, 3),
+        **(reg or {"regime": 0}),
+        "levels":          _levels(h4_closed["high"].to_numpy()[:i], h4_closed["low"].to_numpy()[:i]),
+        "stops":           stops,
+    }
+
+
+def market_snapshot(h4_closed: pd.DataFrame, daily: pd.DataFrame, spot: float, now: int) -> dict:
+    """What the strategy is waiting for right now. The next decision is made
+    when the forming 4H bar closes; its close is compared with the levels of
+    the completed bars before it, under that day's regime."""
+    last = int(h4_closed["epoch"].iloc[-1])
+    forming = last + GRAN_4H
+    reg = regime_detail(daily, forming) or {"regime": 0}
+    levels = _levels(h4_closed["high"].to_numpy(), h4_closed["low"].to_numpy())
+    a = float(atr(h4_closed)[-1])
+
+    def dist(level: float) -> float:
+        return round((level - spot) / spot * 100, 2)
+
+    side = reg["regime"]
+    trigger = None
+    if side > 0:
+        trigger = {"side": "BUY", "level": levels["high20"], "distance_pct": dist(levels["high20"]),
+                   "level_55": levels["high55"], "distance_55_pct": dist(levels["high55"])}
+    elif side < 0:
+        trigger = {"side": "SELL", "level": levels["low20"], "distance_pct": dist(levels["low20"]),
+                   "level_55": levels["low55"], "distance_55_pct": dist(levels["low55"])}
+    return {
+        "spot":            round(spot, 2),
+        "as_of":           now,
+        "next_close_epoch": forming + GRAN_4H,
+        "atr":             round(a, 2),
+        "atr_pct":         round(a / spot * 100, 3),
+        **reg,
+        "levels":          levels,
+        "trigger":         trigger,
+    }
+
+
 def regime_up(daily: pd.DataFrame, bar_epoch: int) -> bool:
     return regime(daily, bar_epoch) == 1
 
@@ -206,6 +299,10 @@ class TrendTrader:
         self._signal_id: int | None = None
         self._signal_loaded = False
         self._placed_this_cycle = 0
+        # Latest data, for the app's Signals screen (GET /signals).
+        self.h4: pd.DataFrame | None = None
+        self.daily: pd.DataFrame | None = None
+        self.snapshot: dict | None = None
 
     async def run_cycle(self, service: DerivTradingService, all_users: list[dict]):
         now = int(time.time())
@@ -234,6 +331,12 @@ class TrendTrader:
             f"signals={[k for k, v in signals.items() if v] or 'none'}"
         )
 
+        self.h4, self.daily = h4, daily
+        try:
+            self.snapshot = market_snapshot(h4, daily, spot, now)
+        except Exception as e:
+            logger.warning(f"Trend: market snapshot failed: {e}")
+
         if not self._signal_loaded:
             latest = db.get_latest_trend_signal()
             if latest:
@@ -243,6 +346,16 @@ class TrendTrader:
         fired = [k for k, v in signals.items() if v]
         if bar_ep != self._signal_bar:
             features = {"bar_epoch": bar_ep, "regime": trend, "fired": fired, "atr": round(a_now, 2)}
+            # Kept with the signal so the app can show the numbers even when
+            # the bar has aged out of the candles held in memory.
+            try:
+                detail = describe_bar(h4, daily, bar_ep)
+                if detail:
+                    features.update({k: detail[k] for k in
+                                     ("levels", "stops", "atr_pct", "sma50", "sma200", "daily_close")
+                                     if k in detail})
+            except Exception as e:
+                logger.warning(f"Trend: describe_bar failed: {e}")
             if fired:
                 lookbacks = sorted({s["lookback"] for s in SLEEVES if s["id"] in fired}, reverse=True)
                 days = round(lookbacks[0] * 4 / 24)
@@ -294,7 +407,10 @@ class TrendTrader:
         try:
             await svc.authenticate()
             info = await svc.get_account_info()
-            balance = float(info.get("balance", 0.0))
+            # Demo accounts can use a chosen practice balance (practice.py);
+            # real accounts always use the real Deriv balance.
+            balance = effective_balance(u, info.get("account_id"),
+                                        float(info.get("balance", 0.0)))
             # Stamp the day's opening balance on ANY day the bot touches this
             # account (no-op once set). Trend positions often close days after
             # they open; stamping only on entry days would leave exit-only days
@@ -302,9 +418,12 @@ class TrendTrader:
             # trip on exactly the days losses get realised.
             db.maybe_set_opening_balance(username, balance)
             open_sleeves = set()
+            # This user's own settings (Settings > Risk); defaults when unset.
+            risk_pct = effective_risk_pct(u.get("risk_pct"), balance)
+            daily_pct = effective_daily_loss_pct(u.get("daily_loss_pct"))
             for p in positions:
                 try:
-                    closed = await self._manage_position(svc, p, h4, spot, now)
+                    closed = await self._manage_position(svc, p, h4, spot, now, daily_pct)
                 except Exception as e:
                     # e.g. Deriv rejects a sell while the market is closed:
                     # keep the position, retry next cycle, manage the others.
@@ -313,11 +432,13 @@ class TrendTrader:
                 if not closed:
                     open_sleeves.add(p["sleeve"])
             if want_entries:
-                await self._enter(svc, username, balance, h4, bar_ep, a_now, signals, open_sleeves, now)
+                await self._enter(svc, username, balance, h4, bar_ep, a_now, signals, open_sleeves, now,
+                                  risk_pct)
         finally:
             await svc.close()
 
-    async def _manage_position(self, svc, p, h4, spot, now) -> bool:
+    async def _manage_position(self, svc, p, h4, spot, now,
+                               daily_loss_pct: float = TREND_MAX_DAILY_LOSS_PCT) -> bool:
         """Returns True if the position is now closed."""
         cid, username = p["contract_id"], p["username"]
         poc = await svc.get_contract(cid)
@@ -342,16 +463,19 @@ class TrendTrader:
             await svc.sell_contract(cid)
             poc = await svc.get_contract(cid)
         profit = float(poc.get("profit", 0) or 0)
-        db.close_trend_position(cid, username, now, profit, reason)
+        if db.close_trend_position(cid, username, now, profit, reason) is False:
+            return True  # already closed manually from the app, and settled there
         await self.strategy._settle_contract(cid, profit, username, TREND_MAX_CONSECUTIVE_LOSSES,
-                                             TREND_MAX_DAILY_LOSS_PCT)
+                                             daily_loss_pct)
         return True
 
-    async def _enter(self, svc, username, balance, h4, bar_ep, a_now, signals, open_sleeves, now):
-        # Fixed fractional sizing, as backtested: 1% of the current balance per
-        # signal (capped, see position_sizing.trend_risk_amount), no recovery
-        # step-down and no win-rate caution.
-        total_risk = trend_risk_amount(balance)
+    async def _enter(self, svc, username, balance, h4, bar_ep, a_now, signals, open_sleeves, now,
+                     risk_pct: float | None = None):
+        # Fixed fractional sizing, as backtested: the user's risk % (default
+        # 1%) of the current balance per signal (capped, see
+        # position_sizing.trend_risk_amount), no recovery step-down and no
+        # win-rate caution.
+        total_risk = trend_risk_amount(balance, risk_pct)
         sleeve_risk = round(total_risk / SLEEVES_PER_SIDE, 2)
         entry = float(h4["close"].iloc[-1])
         for s in SLEEVES:
