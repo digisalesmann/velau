@@ -1093,16 +1093,25 @@ def get_pending_payment(user=Depends(get_current_user)):
     }
 
 
+@app.get("/subscription/plans")
+def subscription_plans():
+    """Current plan prices, including any running promotion and when it ends.
+    Public: the prices aren't secret, and the paywall can load them before the
+    token is checked."""
+    from payments import plans_payload
+    return plans_payload()
+
+
 @app.get("/subscription/methods")
 def list_payment_methods(plan: Optional[str] = None, user=Depends(get_current_user)):
     """Enabled payment methods for the checkout picker. If `plan` is given,
     bank_transfer methods get a live-converted preview_amount/preview_currency
     so the user can compare methods before committing to one — omitted (not
     an error) when a rate isn't available or no plan was passed."""
-    from payments import PLANS
+    from payments import PLANS, plan_price_usd
 
     methods = db.get_payment_methods(enabled_only=True)
-    price_usd = PLANS.get(plan, {}).get("usd") if plan else None
+    price_usd = plan_price_usd(plan) if plan in PLANS else None
     if price_usd is not None:
         for m in methods:
             if m["type"] == "bank_transfer" and m.get("bank_currency"):
@@ -1119,7 +1128,7 @@ def create_subscription(req: SubscriptionCreateRequest,
     """Create a pending order against an admin-configured payment method.
     No external processor — the user pays externally and submits proof for
     admin review via /subscription/proof."""
-    from payments import PLANS
+    from payments import PLANS, plan_price_usd
 
     if req.plan not in PLANS:
         raise HTTPException(status_code=400, detail="Invalid plan. Choose monthly, yearly, or lifetime.")
@@ -1139,7 +1148,7 @@ def create_subscription(req: SubscriptionCreateRequest,
     if not method["enabled"]:
         raise HTTPException(status_code=400, detail="This payment method is no longer available.")
 
-    price_usd = PLANS[req.plan]["usd"]
+    price_usd = plan_price_usd(req.plan)
     payment_id = uuid.uuid4().hex
 
     if method["type"] == "crypto":
