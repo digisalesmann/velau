@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import uuid
 import base64
@@ -795,7 +796,22 @@ async def get_open_contracts(user=Depends(get_current_user)):
             c = response.get("proposal_open_contract")
             if not c or c.get("is_expired") or c.get("is_settleable"):
                 continue
+            pos = trails.get(str(c.get("contract_id"))) or {}
+            limits = c.get("limit_order") or {}
+            sl, tp = limits.get("stop_loss") or {}, limits.get("take_profit") or {}
             open_list.append({
+                # Extra detail for the app's live trade screen.
+                "bid_price":          c.get("bid_price"),
+                "commission":         c.get("commission"),
+                "currency":           c.get("currency", "USD"),
+                "purchase_time":      c.get("purchase_time"),
+                "transaction_id":     (c.get("transaction_ids") or {}).get("buy"),
+                "stop_loss_amount":   sl.get("order_amount"),
+                "stop_loss_price":    sl.get("value"),
+                "take_profit_amount": tp.get("order_amount"),
+                "initial_stop":       pos.get("initial_stop"),
+                "sleeve":             pos.get("sleeve"),
+                "account_type":       account_type,
                 "contract_id":   c.get("contract_id"),
                 "symbol":        c.get("underlying_symbol", "frxXAUUSD"),
                 "contract_type": c.get("contract_type", ""),
@@ -1151,6 +1167,33 @@ def list_payment_methods(plan: Optional[str] = None, user=Depends(get_current_us
     return {"methods": methods}
 
 
+def _bank_payment_lines(method: dict) -> str:
+    """Bank details for the payer, one "Label: value" line each (the app turns
+    every line into its own copyable row), labelled for the method's rail."""
+    rail = method.get("bank_rail") or "local"
+    one_line = lambda v: ", ".join(p.strip() for p in str(v).splitlines() if p.strip())
+    lines = [f'Bank: {method["bank_name"]}']
+    if method.get("bank_address") and rail in ("wire", "swift"):
+        lines.append(f'Bank Address: {one_line(method["bank_address"])}')
+    lines.append(f'{"Beneficiary" if rail in ("wire", "swift") else "Account Name"}: '
+                 f'{method["bank_account_name"]}')
+    if method.get("beneficiary_address") and rail in ("wire", "swift"):
+        lines.append(f'Beneficiary Address: {one_line(method["beneficiary_address"])}')
+    if method.get("bank_account_number"):
+        lines.append(f'Account Number: {method["bank_account_number"]}')
+    if rail == "ach" and method.get("bank_account_type"):
+        lines.append(f'Account Type: {str(method["bank_account_type"]).capitalize()}')
+    if method.get("bank_routing_number"):
+        label = {"ach": "ACH Routing Number", "wire": "Wire Routing Number (ABA)"}.get(
+            rail, "Routing Number")
+        lines.append(f'{label}: {method["bank_routing_number"]}')
+    if method.get("bank_swift"):
+        lines.append(f'SWIFT/BIC: {str(method["bank_swift"]).upper()}')
+    if method.get("bank_iban"):
+        lines.append(f'IBAN: {method["bank_iban"]}')
+    return "\n".join(lines)
+
+
 @app.post("/subscription/create")
 def create_subscription(req: SubscriptionCreateRequest,
                               user=Depends(get_current_user)):
@@ -1193,16 +1236,9 @@ def create_subscription(req: SubscriptionCreateRequest,
                 status_code=503,
                 detail="Live exchange rate is temporarily unavailable. Please try again shortly.",
             )
-        lines = [f'Bank: {method["bank_name"]}', f'Account Name: {method["bank_account_name"]}',
-                  f'Account Number: {method["bank_account_number"]}']
-        if method.get("bank_routing_number"):
-            lines.append(f'Routing Number: {method["bank_routing_number"]}')
-        if method.get("bank_swift"):
-            lines.append(f'SWIFT: {method["bank_swift"]}')
-        if method.get("bank_iban"):
-            lines.append(f'IBAN: {method["bank_iban"]}')
-        pay_address  = "\n".join(lines)
-        pay_currency = f'Bank Transfer ({currency_code})'
+        pay_address  = _bank_payment_lines(method)
+        rail = method.get("bank_rail") or "local"
+        pay_currency = f'{RAIL_LABELS.get(rail, "Bank Transfer")} ({currency_code})'
 
     db.create_pending_subscription(
         username=user.username,
@@ -1370,6 +1406,11 @@ class AdminPaymentMethodRequest(BaseModel):
     bank_swift:          Optional[str] = None
     bank_iban:           Optional[str] = None
     bank_currency:       Optional[str] = None
+    # How a bank method is paid: local | ach | wire | swift (see database.BANK_RAILS)
+    bank_rail:           Optional[str] = None
+    bank_account_type:   Optional[str] = None   # ACH: checking | savings
+    bank_address:        Optional[str] = None   # wire / SWIFT
+    beneficiary_address: Optional[str] = None   # wire / SWIFT
 
 class AdminPaymentMethodUpdateRequest(AdminPaymentMethodRequest):
     id: int
@@ -1419,20 +1460,80 @@ def admin_revoke(req: AdminRevokeRequest, user=Depends(_require_admin)):
     return {"ok": True}
 
 
+RAIL_LABELS = {
+    "local": "Bank Transfer",
+    "ach":   "ACH Transfer",
+    "wire":  "Wire Transfer",
+    "swift": "International Wire (SWIFT)",
+}
+
+
+def _clean(v: Optional[str]) -> Optional[str]:
+    v = (v or "").strip()
+    return v or None
+
+
+def _bank_extras(req: AdminPaymentMethodRequest) -> dict:
+    """The rail-specific columns, normalised; all None for crypto."""
+    if req.type != "bank_transfer":
+        return {"bank_rail": None, "bank_account_type": None,
+                "bank_address": None, "beneficiary_address": None}
+    return {
+        "bank_rail":           (req.bank_rail or "local").strip().lower(),
+        "bank_account_type":   (_clean(req.bank_account_type) or "").lower() or None,
+        "bank_address":        _clean(req.bank_address),
+        "beneficiary_address": _clean(req.beneficiary_address),
+    }
+
+
 def _validate_payment_method_fields(req: AdminPaymentMethodRequest):
+    def bad(msg):
+        raise HTTPException(status_code=400, detail=msg)
+
     if req.type not in ("crypto", "bank_transfer"):
-        raise HTTPException(status_code=400, detail="type must be 'crypto' or 'bank_transfer'.")
+        bad("type must be 'crypto' or 'bank_transfer'.")
     if not req.label.strip():
-        raise HTTPException(status_code=400, detail="label is required.")
+        bad("label is required.")
     if req.type == "crypto":
         if not req.crypto_address or not req.crypto_currency:
-            raise HTTPException(status_code=400, detail="crypto_address and crypto_currency are required.")
-    else:
-        if not req.bank_name or not req.bank_account_name or not req.bank_account_number:
-            raise HTTPException(
-                status_code=400,
-                detail="bank_name, bank_account_name, and bank_account_number are required.",
-            )
+            bad("crypto_address and crypto_currency are required.")
+        return
+
+    rail = (req.bank_rail or "local").strip().lower()
+    if rail not in db.BANK_RAILS:
+        bad("bank_rail must be one of: local, ach, wire, swift.")
+    if not _clean(req.bank_name) or not _clean(req.bank_account_name):
+        bad("Bank name and account name are required.")
+    routing = re.sub(r"\s", "", req.bank_routing_number or "")
+    swift = re.sub(r"\s", "", req.bank_swift or "").upper()
+    currency = (req.bank_currency or "").strip().upper()
+
+    if rail in ("ach", "wire"):
+        if currency != "USD":
+            bad("ACH and US wire transfers are in USD. Set the currency to USD.")
+        if not _clean(req.bank_account_number):
+            bad("Account number is required.")
+        if not re.fullmatch(r"\d{9}", routing):
+            bad("A US routing number (ABA) is 9 digits.")
+    if rail == "ach" and (req.bank_account_type or "").strip().lower() not in ("checking", "savings"):
+        bad("Choose the account type: checking or savings.")
+    if rail in ("wire", "swift"):
+        if not _clean(req.bank_address):
+            bad("Bank address is required for wire transfers.")
+        if not _clean(req.beneficiary_address):
+            bad("Beneficiary address is required for wire transfers.")
+    if rail == "swift":
+        if not currency:
+            bad("Currency is required.")
+        if not re.fullmatch(r"[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?", swift):
+            bad("A SWIFT/BIC code is 8 or 11 letters and numbers.")
+        if not _clean(req.bank_account_number) and not _clean(req.bank_iban):
+            bad("Add an account number or an IBAN.")
+    if rail == "local":
+        if not currency:
+            bad("Currency is required.")
+        if not _clean(req.bank_account_number):
+            bad("Account number is required.")
 
 
 @app.get("/admin/payment_methods")
@@ -1452,7 +1553,8 @@ async def admin_create_payment_method(req: AdminPaymentMethodRequest, user=Depen
         crypto_address=req.crypto_address, crypto_network=req.crypto_network, crypto_currency=req.crypto_currency,
         bank_name=req.bank_name, bank_account_name=req.bank_account_name, bank_account_number=req.bank_account_number,
         bank_routing_number=req.bank_routing_number, bank_swift=req.bank_swift, bank_iban=req.bank_iban,
-        bank_currency=req.bank_currency, logo_url=logo_url,))
+        bank_currency=req.bank_currency, logo_url=logo_url,
+        **_bank_extras(req)))
     return {"id": method_id}
 
 
@@ -1467,7 +1569,8 @@ async def admin_update_payment_method(req: AdminPaymentMethodUpdateRequest, user
         crypto_address=req.crypto_address, crypto_network=req.crypto_network, crypto_currency=req.crypto_currency,
         bank_name=req.bank_name, bank_account_name=req.bank_account_name, bank_account_number=req.bank_account_number,
         bank_routing_number=req.bank_routing_number, bank_swift=req.bank_swift, bank_iban=req.bank_iban,
-        bank_currency=req.bank_currency, logo_url=logo_url,))
+        bank_currency=req.bank_currency, logo_url=logo_url,
+        **_bank_extras(req)))
     return {"ok": True}
 
 
@@ -1475,6 +1578,19 @@ async def admin_update_payment_method(req: AdminPaymentMethodUpdateRequest, user
 def admin_delete_payment_method(req: AdminPaymentMethodDeleteRequest, user=Depends(_require_admin)):
     db.delete_payment_method(req.id)
     return {"ok": True}
+
+
+class AdminCleanupRequest(BaseModel):
+    dry_run: bool = True
+
+
+@app.post("/admin/subscriptions/cleanup")
+def admin_cleanup_subscriptions(req: AdminCleanupRequest, user=Depends(_require_admin)):
+    """Preview (dry_run) or remove orders that never involved a payment."""
+    result = db.cleanup_subscriptions(dry_run=req.dry_run)
+    if not req.dry_run:
+        logger.info(f"Admin {user.username} cleaned up {result['total']} unpaid orders: {result}")
+    return result
 
 
 @app.post("/admin/subscriptions/approve")

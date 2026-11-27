@@ -56,6 +56,15 @@ else:
     logger.warning("⚠️  DATABASE_URL not set — falling back to SQLite")
 
 
+
+PAYMENT_METHOD_EXTRA_COLUMNS = [
+    ("logo_url", "TEXT DEFAULT NULL"),
+    ("bank_rail", "TEXT DEFAULT NULL"),
+    ("bank_account_type", "TEXT DEFAULT NULL"),
+    ("bank_address", "TEXT DEFAULT NULL"),
+    ("beneficiary_address", "TEXT DEFAULT NULL"),
+]
+
 def _checkout():
     """Get a live pooled connection, replacing any that died while idle."""
     for _ in range(3):
@@ -340,9 +349,7 @@ def init_db():
                     PRIMARY KEY (contract_id, username)
                 )
             """)
-            for col, defn in [
-                ("logo_url", "TEXT DEFAULT NULL"),
-            ]:
+            for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
                     cur.execute("SAVEPOINT add_col")
                     cur.execute(f"ALTER TABLE payment_methods ADD COLUMN {col} {defn}")
@@ -521,9 +528,7 @@ def init_db():
                     PRIMARY KEY (contract_id, username)
                 )
             """)
-            for col, defn in [
-                ("logo_url", "TEXT DEFAULT NULL"),
-            ]:
+            for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
 
     logger.info(f"✅ DB ready ({'PostgreSQL' if _USE_POSTGRES else 'SQLite'})")
@@ -1246,13 +1251,44 @@ def get_unresolved_subscription_for_user(username: str) -> dict | None:
 
 
 def cancel_pending_subscription(payment_id: str, username: str):
-    """Mark a pending subscription as cancelled. Only cancels if still pending and owned by user.
-    Deliberately does NOT cancel 'pending_review' — once proof is submitted,
+    """Remove a pending order the user backed out of. Only while still pending
+    (no proof, no money) and owned by the user, so it carries no record value;
+    deleting it instead of marking it 'cancelled' keeps the admin list clean.
+    Deliberately does NOT touch 'pending_review': once proof is submitted,
     only admin approve/reject should resolve it, preserving an audit trail."""
     execute(
-        "UPDATE subscriptions SET status = 'cancelled' WHERE payment_id = ? AND username = ? AND status = 'pending'",
+        "DELETE FROM subscriptions WHERE payment_id = ? AND username = ? AND status = 'pending'",
         (payment_id, username),
     )
+
+
+ABANDONED_PENDING_DAYS = 7
+
+
+def cleanup_subscriptions(dry_run: bool = True) -> dict:
+    """Removes orders that never involved a payment: 'cancelled' ones, and
+    'pending' ones (no proof submitted) older than ABANDONED_PENDING_DAYS.
+    Active, expired, revoked, rejected and under-review orders are kept.
+    With dry_run, only counts what would be removed."""
+    cutoff = (f"NOW() - INTERVAL '{ABANDONED_PENDING_DAYS} days'" if _USE_POSTGRES
+              else f"datetime('now', '-{ABANDONED_PENDING_DAYS} days')")
+    where = f"""
+        status = 'cancelled'
+        OR (status = 'pending' AND proof_image_url IS NULL
+            AND proof_reference IS NULL AND created_at < {cutoff})
+    """
+    counts = fetchone(f"""
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled,
+          COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS abandoned
+        FROM subscriptions WHERE {where}
+    """) or {}
+    result = {"cancelled": int(counts.get("cancelled") or 0),
+              "abandoned": int(counts.get("abandoned") or 0)}
+    result["total"] = result["cancelled"] + result["abandoned"]
+    if not dry_run and result["total"]:
+        execute(f"DELETE FROM subscriptions WHERE {where}")
+    return result
 
 
 def submit_payment_proof(payment_id: str, reference: str, image_url: str | None):
@@ -1304,6 +1340,13 @@ def admin_reject_subscription(sub_id: int, admin_username: str, reason: str):
 
 # ── Payment methods ────────────────────────────────────────────────────────────
 
+# Added after the table was first created. bank_rail says how a bank method is
+# paid: 'local' (a domestic transfer, e.g. NGN), or the USD rails 'ach',
+# 'wire' (US domestic wire) and 'swift' (international wire).
+BANK_RAILS = ("local", "ach", "wire", "swift")
+_BANK_EXTRA_FIELDS = ("bank_rail", "bank_account_type", "bank_address", "beneficiary_address")
+
+
 def get_payment_methods(enabled_only: bool = True) -> list[dict]:
     if enabled_only:
         return fetchall(
@@ -1324,12 +1367,15 @@ def create_payment_method(
     bank_name: str = None, bank_account_name: str = None, bank_account_number: str = None,
     bank_routing_number: str = None, bank_swift: str = None, bank_iban: str = None,
     bank_currency: str = None, logo_url: str = None,
+    bank_rail: str = None, bank_account_type: str = None,
+    bank_address: str = None, beneficiary_address: str = None,
 ) -> int | None:
     params = (
         type, label, bool(enabled), int(sort_order), instructions,
         crypto_address, crypto_network, crypto_currency,
         bank_name, bank_account_name, bank_account_number,
         bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url,
+        bank_rail, bank_account_type, bank_address, beneficiary_address,
     )
     with get_conn() as (conn, cur):
         if _USE_POSTGRES:
@@ -1339,8 +1385,10 @@ def create_payment_method(
                   (type, label, enabled, sort_order, instructions,
                    crypto_address, crypto_network, crypto_currency,
                    bank_name, bank_account_name, bank_account_number,
-                   bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url,
+                   bank_rail, bank_account_type, bank_address, beneficiary_address)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s)
                 RETURNING id
                 """,
                 params,
@@ -1354,8 +1402,9 @@ def create_payment_method(
                   (type, label, enabled, sort_order, instructions,
                    crypto_address, crypto_network, crypto_currency,
                    bank_name, bank_account_name, bank_account_number,
-                   bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url,
+                   bank_rail, bank_account_type, bank_address, beneficiary_address)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             )
@@ -1369,6 +1418,8 @@ def update_payment_method(
     bank_name: str = None, bank_account_name: str = None, bank_account_number: str = None,
     bank_routing_number: str = None, bank_swift: str = None, bank_iban: str = None,
     bank_currency: str = None, logo_url: str = None,
+    bank_rail: str = None, bank_account_type: str = None,
+    bank_address: str = None, beneficiary_address: str = None,
 ):
     execute(
         """
@@ -1377,13 +1428,15 @@ def update_payment_method(
             crypto_address = ?, crypto_network = ?, crypto_currency = ?,
             bank_name = ?, bank_account_name = ?, bank_account_number = ?,
             bank_routing_number = ?, bank_swift = ?, bank_iban = ?, bank_currency = ?,
-            logo_url = ?, updated_at = CURRENT_TIMESTAMP
+            logo_url = ?, bank_rail = ?, bank_account_type = ?, bank_address = ?,
+            beneficiary_address = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
         """,
         (type, label, bool(enabled), int(sort_order), instructions,
          crypto_address, crypto_network, crypto_currency,
          bank_name, bank_account_name, bank_account_number,
          bank_routing_number, bank_swift, bank_iban, bank_currency, logo_url,
+         bank_rail, bank_account_type, bank_address, beneficiary_address,
          method_id),
     )
 
