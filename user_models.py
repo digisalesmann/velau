@@ -24,7 +24,16 @@ logger = logging.getLogger("Auth")
 pwd_context = PasswordHash([BcryptHasher()])
 SECRET_KEY  = os.getenv("SECRET_KEY", "REPLACE_WITH_A_SECURE_RANDOM_KEY")
 ALGORITHM   = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
+# Sessions slide: any successful request with a token older than
+# TOKEN_RENEW_AFTER gets a fresh one back in the X-Refreshed-Token header (see
+# main._renew_session), so people who open the app at least once a month are
+# never signed out. A token left unused for 30 days expires.
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 30  # 30 days
+TOKEN_RENEW_AFTER = timedelta(hours=12)
+
+# Sent with every 401 caused by a bad or expired token (never with a wrong
+# password), so the app knows to sign the user out instead of showing an error.
+SESSION_INVALID_HEADERS = {"WWW-Authenticate": "Bearer", "X-Session-Invalid": "1"}
 
 security = HTTPBearer()
 router   = APIRouter()
@@ -77,8 +86,25 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     expire    = datetime.utcnow() + (
         expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "iat": datetime.utcnow()})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def renewed_token(token: str) -> Optional[str]:
+    """A fresh token for `token` if it's valid but older than
+    TOKEN_RENEW_AFTER, else None. Tokens from before `iat` was added count as
+    old."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        return None
+    username = payload.get("sub")
+    if not username:
+        return None
+    iat = payload.get("iat")
+    if iat is not None and datetime.utcnow() - datetime.utcfromtimestamp(iat) < TOKEN_RENEW_AFTER:
+        return None
+    return create_access_token(data={"sub": username})
 
 
 # ── DB wrappers ────────────────────────────────────────────────────────────────
@@ -102,7 +128,7 @@ def get_current_user(
     exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
+        headers=SESSION_INVALID_HEADERS,
     )
     try:
         payload  = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
@@ -113,6 +139,7 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=f"Invalid token: {e}",
+            headers=SESSION_INVALID_HEADERS,
         )
     user = get_user_from_db(username)
     if not user:

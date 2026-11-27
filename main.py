@@ -196,6 +196,19 @@ async def _log_slow_requests(request, call_next):
         logger.warning(f"🐢 {request.method} {request.url.path} {response.status_code} {ms:.0f}ms")
     return response
 
+@app.middleware("http")
+async def _renew_session(request, call_next):
+    """Slide the session: hand back a fresh token on successful authenticated
+    requests once the current one is a few hours old. The app stores it."""
+    response = await call_next(request)
+    auth = request.headers.get("authorization", "")
+    if response.status_code < 400 and auth[:7].lower() == "bearer ":
+        from user_models import renewed_token
+        new = renewed_token(auth[7:].strip())
+        if new:
+            response.headers["X-Refreshed-Token"] = new
+    return response
+
 from public_pages import router as public_router
 app.include_router(public_router)
 
