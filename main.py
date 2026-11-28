@@ -244,6 +244,7 @@ class DashboardResponse(BaseModel):
     trade_in_progress:   bool = False
     in_session:          bool = True
     session_hours:       str = ""
+    mins_to_session:     int = 0    # minutes until the market reopens (0 when open)
     deriv_connected:     bool = False
     display_name:        Optional[str] = None
     avatar_url:           Optional[str] = None
@@ -691,6 +692,7 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
         trade_in_progress=trade_open,
         in_session=session["in_session"],
         session_hours=session["session_hours"],
+        mins_to_session=int(session.get("mins_to_session") or 0),
         deriv_connected=bool(deriv_token),
         display_name=profile.get("display_name"),
         avatar_url=profile.get("avatar_url"),
@@ -709,18 +711,53 @@ async def get_dashboard(user=Depends(get_current_user), tz_offset: int = 0):
 
 class DeleteAccountRequest(BaseModel):
     confirm: str
+    # Fresh Firebase ID token from re-entering the password / Google sign-in.
+    firebase_token: Optional[str] = None
+    # Required when the account has 2FA turned on.
+    totp_code: Optional[str] = None
+
+
+@app.get("/account/delete/precheck")
+def delete_account_precheck(user=Depends(get_current_user)):
+    """What the delete screen needs to know before asking for anything."""
+    tfa = db.get_totp_data(user.username)
+    return {
+        "open_trades":         bool(db.get_open_trend_positions(user.username)),
+        "tfa_enabled":         bool(tfa and tfa.get("totp_enabled")),
+        "subscription_active": db.get_active_subscription(user.username) is not None,
+    }
 
 
 @app.post("/account/delete")
 def delete_account(req: DeleteAccountRequest, user=Depends(get_current_user)):
-    """Permanently delete the signed-in user's account and data."""
+    """Permanently delete the signed-in user's account and data.
+
+    Protected by a step-up check: a sign-in from the last few minutes (password
+    or Google, verified through Firebase) and, if 2FA is on, a current
+    authenticator code. A stolen or left-open session alone can't delete the
+    account."""
+    import pyotp
+    from rate_limit import delete_account_limiter
+    from user_models import verify_recent_signin
+
     if req.confirm.strip().upper() != "DELETE":
         raise HTTPException(status_code=400, detail='Type DELETE to confirm.')
+    delete_account_limiter.check(user.username)
     if db.get_open_trend_positions(user.username):
         raise HTTPException(
             status_code=409,
             detail="You have open trades. Wait for them to close, or close them on Deriv, then try again.",
         )
+    verify_recent_signin(req.firebase_token or "", user.username)
+    tfa = db.get_totp_data(user.username)
+    if tfa and tfa.get("totp_enabled"):
+        code = (req.totp_code or "").strip()
+        if not code or not pyotp.TOTP(tfa["totp_secret"]).verify(code, valid_window=1):
+            raise HTTPException(
+                status_code=403,
+                detail="That authenticator code isn't right. Try the current one.",
+                headers={"X-2FA-Required": "1"},
+            )
     db.delete_user_account(user.username)
     # Google sign-in users also have a Firebase account; remove it too.
     try:

@@ -269,6 +269,37 @@ def _get_firebase_app():
     return firebase_admin.get_app()
 
 
+# A sign-in older than this doesn't count as "just confirmed it's you".
+RECENT_SIGNIN_SECONDS = 5 * 60
+
+
+def verify_recent_signin(firebase_token: str, username: str) -> None:
+    """Step-up check for sensitive actions (account deletion): the user must
+    have signed in to Firebase again within the last few minutes, as the
+    same account. Raises 403 otherwise. 403, not 401, so the app doesn't
+    treat it as an expired session."""
+    import time
+    from firebase_admin import auth as fb_auth
+    denied = HTTPException(
+        status_code=403,
+        detail="Please confirm it's you by signing in again.",
+        headers={"X-Reauth-Required": "1"},
+    )
+    if not firebase_token:
+        raise denied
+    try:
+        _get_firebase_app()
+        decoded = fb_auth.verify_id_token(firebase_token)
+    except Exception:
+        raise denied
+    email = (decoded.get("email") or "").strip().lower()
+    if email != username.strip().lower():
+        raise denied
+    auth_time = int(decoded.get("auth_time") or 0)
+    if time.time() - auth_time > RECENT_SIGNIN_SECONDS:
+        raise denied
+
+
 @router.post("/auth/firebase", response_model=Token)
 def auth_firebase(req: FirebaseAuthRequest):
     """
