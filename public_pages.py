@@ -23,8 +23,11 @@ _POLICY = [
         "Device & push data: your Firebase Cloud Messaging token, used to deliver trade and account notifications.",
         "Payment data: for subscription payments, the payment method you chose, transaction references, and the payment screenshot you upload as proof. We do not collect card numbers.",
         "Usage & diagnostic data: app version, device type, crash logs, and general usage patterns to help us fix bugs and improve the service.",
+        "Support conversations: the messages and screenshots you send us from Help & Support, together with your app version, device type and a summary of your account settings (plan, bot on or off, risk settings, open positions) so we can help without asking twice.",
+        "Partner programme (only if you apply): your full name, phone number, how you plan to share Velau, and the bank account or USDT wallet where you want commission paid.",
+        "Referrals: if you sign up with a partner's referral code or link, we record which partner referred you. When you install from a partner's link, the app reads the referral code that Google Play passes along.",
     ]),
-    ("2. How We Use Your Information", "We use the information above to: operate and maintain your account; execute trades you've authorized on connected broker accounts; send you push notifications about trade activity; process subscription payments; detect fraud and abuse; provide customer support; and improve the reliability and performance of the service."),
+    ("2. How We Use Your Information", "We use the information above to: operate and maintain your account; execute trades you've authorized on connected broker accounts; send you push notifications about trade activity; process subscription payments; run the partner programme, including crediting referrals and paying commission; detect fraud and abuse; provide customer support; and improve the reliability and performance of the service."),
     ("3. Legal Basis for Processing", "We process your data on the basis of: performance of our contract with you (providing the trading service you signed up for); your consent (e.g. push notifications, optional biometric login); and our legitimate interest in keeping the service secure and reliable."),
     ("4. Who We Share Data With", [
         "We do not sell your personal data. We share limited data only with the service providers that make Velau work:",
@@ -33,9 +36,10 @@ _POLICY = [
         "Google Sign-In: if you choose to sign in with Google, Google authenticates your identity on our behalf.",
         "Our hosting and database providers: store your account, trade history, and app data securely.",
         "Payment providers: process and verify subscription payments.",
+        "The partner who referred you (if any): a partly hidden version of your email, when you joined, whether you subscribe and to which plan, and the commission earned on your payments. Partners never see your trades, balance or Deriv account.",
         "Law enforcement or regulators: only where required by applicable law.",
     ]),
-    ("5. Data Retention", f"We retain your account and trading data for as long as your account is active. You can delete your account at any time from Account > Delete Account in the app, or by emailing {CONTACT} from your registered email. Deletion permanently removes your account, Deriv token, trade history, signals and notification tokens. Subscription payment records are kept for accounting and legal purposes, with your email removed."),
+    ("5. Data Retention", f"We retain your account and trading data for as long as your account is active. You can delete your account at any time from Account > Delete Account in the app, or by emailing {CONTACT} from your registered email. Deletion permanently removes your account, Deriv token, trade history, signals and notification tokens. Deletion also removes your support conversations, partner profile and referral link. Subscription payment records, and partner commission and payout records, are kept for accounting and legal purposes, with your email removed."),
     ("6. Data Security", "We use industry-standard measures to protect your data, including encrypted connections (HTTPS), restricted access to stored broker tokens, password hashing, optional two-factor authentication, and optional biometric app lock. No system is 100% secure, and we cannot guarantee absolute security of information transmitted over the internet."),
     ("7. International Data Transfers", "Velau is offered globally. Your information may be processed and stored on servers located outside your country of residence, including in jurisdictions with different data protection laws than your own. By using Velau, you consent to this transfer and processing."),
     ("8. Your Rights", f"Depending on your location, you may have the right to: access the personal data we hold about you; request correction of inaccurate data; request deletion of your data; object to or restrict certain processing; and request a copy of your data in a portable format. To exercise any of these rights, contact us at {CONTACT}. We will respond within a reasonable timeframe."),
@@ -67,7 +71,7 @@ def _page(title: str, body: str) -> HTMLResponse:
 
 @router.get("/privacy", response_class=HTMLResponse, include_in_schema=False)
 def privacy_page():
-    parts = ["<h1>Privacy Policy</h1><p class='muted'>Velau. Last updated: November 2026.</p>"]
+    parts = ["<h1>Privacy Policy</h1><p class='muted'>Velau. Last updated: December 2026.</p>"]
     for heading, content in _POLICY:
         if heading:
             parts.append(f"<h2>{escape(heading)}</h2>")
@@ -101,9 +105,10 @@ We complete requests within 7 days.</p>
   <li>Your connected Deriv API token</li>
   <li>Your trade history, signals and risk settings</li>
   <li>Your notification tokens</li>
+  <li>Your support conversations, partner profile and referral link</li>
 </ul>
 <h2>What we keep</h2>
-<p>Subscription payment records are kept for accounting and legal purposes, with your email removed.
+<p>Subscription payment records, and partner commission and payout records, are kept for accounting and legal purposes, with your email removed.
 Your Deriv account and its money are separate from Velau and are not affected.</p>
 <p><a href='/privacy'>Privacy Policy</a></p>
 """

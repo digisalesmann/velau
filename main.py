@@ -192,6 +192,8 @@ from support import router as support_router
 app.include_router(support_router)
 import partners
 app.include_router(partners.router)
+import pricing_admin
+app.include_router(pricing_admin.router)
 
 
 @app.middleware("http")
@@ -296,7 +298,7 @@ class DerivConnectRequest(BaseModel):
     api_token: str
 
 class SubscriptionCreateRequest(BaseModel):
-    plan: str  # "monthly" | "yearly" | "lifetime"
+    plan: str  # a plan key from /subscription/plans (Admin > Plans)
     payment_method_id: int
 
 class SubmitProofRequest(BaseModel):
@@ -1475,6 +1477,8 @@ def get_pending_payment(user=Depends(get_current_user)):
         "pending": {
             "payment_id":       sub["payment_id"],
             "plan":             sub["plan"],
+            "plan_label":       _plan_label(sub["plan"]),
+            "plan_period":      _plan_period(sub["plan"]),
             "status":           sub["status"],
             "price_usd":        sub["price_usd"],
             "pay_amount":       sub["pay_amount"],
@@ -1489,6 +1493,18 @@ def get_pending_payment(user=Depends(get_current_user)):
             "rejection_reason": sub.get("rejection_reason"),
         }
     }
+
+
+def _plan_label(key: str) -> str:
+    import payments
+    p = payments.get_plan(key)
+    return p["label"] if p else key.replace("_", " ").title()
+
+
+def _plan_period(key: str) -> str:
+    import payments
+    p = payments.get_plan(key)
+    return (p or {}).get("period") or ""
 
 
 @app.get("/subscription/plans")
@@ -1528,10 +1544,10 @@ def list_payment_methods(plan: Optional[str] = None, user=Depends(get_current_us
     bank_transfer methods get a live-converted preview_amount/preview_currency
     so the user can compare methods before committing to one — omitted (not
     an error) when a rate isn't available or no plan was passed."""
-    from payments import PLANS, plan_price_usd
+    from payments import is_orderable, plan_price_usd
 
     methods = db.get_payment_methods(enabled_only=True)
-    price_usd = plan_price_usd(plan) if plan in PLANS else None
+    price_usd = plan_price_usd(plan) if plan and is_orderable(plan) else None
     if price_usd is not None:
         for m in methods:
             if m["type"] == "bank_transfer" and m.get("bank_currency"):
@@ -1575,10 +1591,11 @@ def create_subscription(req: SubscriptionCreateRequest,
     """Create a pending order against an admin-configured payment method.
     No external processor — the user pays externally and submits proof for
     admin review via /subscription/proof."""
-    from payments import PLANS, plan_price_usd
+    from payments import is_orderable, plan_price_usd
 
-    if req.plan not in PLANS:
-        raise HTTPException(status_code=400, detail="Invalid plan. Choose monthly, yearly, or lifetime.")
+    if not is_orderable(req.plan):
+        raise HTTPException(status_code=400, detail="That plan isn't available any more. "
+                                                    "Pull down to refresh the plans.")
 
     if db.get_active_subscription(user.username):
         raise HTTPException(status_code=400, detail="You already have an active subscription.")
@@ -1630,6 +1647,8 @@ def create_subscription(req: SubscriptionCreateRequest,
     return {
         "payment_id":   payment_id,
         "plan":         req.plan,
+        "plan_label":   _plan_label(req.plan),
+        "plan_period":  _plan_period(req.plan),
         "price_usd":    price_usd,
         "pay_amount":   pay_amount,
         "pay_currency": pay_currency,
@@ -1824,8 +1843,8 @@ def admin_cover_awards(user=Depends(_require_admin)):
 
 @app.post("/admin/grant")
 def admin_grant(req: AdminGrantRequest, user=Depends(_require_admin)):
-    from payments import PLANS
-    if req.plan not in PLANS:
+    from payments import is_orderable
+    if not is_orderable(req.plan):
         raise HTTPException(status_code=400, detail="Invalid plan.")
     if not db.get_user(req.username):
         raise HTTPException(status_code=404, detail="User not found.")

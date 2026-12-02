@@ -490,6 +490,37 @@ def init_db():
             cur.execute("CREATE INDEX IF NOT EXISTS idx_commissions_partner ON partner_commissions (partner_username)")
             for t in ("partners", "referrals", "partner_commissions", "partner_payouts"):
                 cur.execute(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
+            # Plans and sales, edited from Admin (payments.py).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS plans (
+                    key         TEXT PRIMARY KEY,
+                    label       TEXT NOT NULL,
+                    usd         DOUBLE PRECISION NOT NULL,
+                    days        INTEGER DEFAULT NULL,
+                    period      TEXT NOT NULL,
+                    badge       TEXT DEFAULT NULL,
+                    sort        INTEGER NOT NULL DEFAULT 0,
+                    active      INTEGER NOT NULL DEFAULT 1,
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS promotions (
+                    id          SERIAL PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    percent     INTEGER NOT NULL,
+                    starts_at   TIMESTAMP NOT NULL,
+                    ends_at     TIMESTAMP NOT NULL,
+                    plan_keys   TEXT DEFAULT NULL,
+                    active      INTEGER NOT NULL DEFAULT 1,
+                    created_by  TEXT DEFAULT NULL,
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("ALTER TABLE plans ENABLE ROW LEVEL SECURITY")
+            cur.execute("ALTER TABLE promotions ENABLE ROW LEVEL SECURITY")
+            _seed_pricing(cur, "%s")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
                     cur.execute("SAVEPOINT add_col")
@@ -797,10 +828,67 @@ def init_db():
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_referrals_partner ON referrals (partner_username)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_commissions_partner ON partner_commissions (partner_username)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS plans (
+                    key         TEXT PRIMARY KEY,
+                    label       TEXT NOT NULL,
+                    usd         REAL NOT NULL,
+                    days        INTEGER DEFAULT NULL,
+                    period      TEXT NOT NULL,
+                    badge       TEXT DEFAULT NULL,
+                    sort        INTEGER NOT NULL DEFAULT 0,
+                    active      INTEGER NOT NULL DEFAULT 1,
+                    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS promotions (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name        TEXT NOT NULL,
+                    percent     INTEGER NOT NULL,
+                    starts_at   DATETIME NOT NULL,
+                    ends_at     DATETIME NOT NULL,
+                    plan_keys   TEXT DEFAULT NULL,
+                    active      INTEGER NOT NULL DEFAULT 1,
+                    created_by  TEXT DEFAULT NULL,
+                    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            _seed_pricing(cur, "?")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
 
     logger.info(f"✅ DB ready ({'PostgreSQL' if _USE_POSTGRES else 'SQLite'})")
+
+
+# The plans and sale that were hard-coded in payments.py before they moved to
+# the database. Inserted once, into empty tables, so the first deploy changes
+# nothing users see.
+SEED_PLANS = (
+    # key, label, usd, days, period, badge, sort
+    ("monthly",  "Monthly",  149.90, 30,   "per month", None,         10),
+    ("yearly",   "Yearly",   1699.00, 365, "per year",  "BEST VALUE", 20),
+    ("lifetime", "Lifetime", 7800.00, None, "one-time", None,         30),
+)
+SEED_PROMO = ("Year-End Sale", 60, "2026-11-01 00:00:00", "2026-12-31 23:00:00")   # UTC; ends midnight Lagos
+
+
+def _seed_pricing(cur, p):
+    cur.execute("SELECT COUNT(*) AS n FROM plans")
+    row = cur.fetchone()
+    if int(row["n"] if hasattr(row, "keys") else row[0]) > 0:
+        return
+    for key, label, usd, days, period, badge, sort in SEED_PLANS:
+        cur.execute(f"INSERT INTO plans (key, label, usd, days, period, badge, sort, active) "
+                    f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, 1)",
+                    (key, label, usd, days, period, badge, sort))
+    cur.execute("SELECT COUNT(*) AS n FROM promotions")
+    row = cur.fetchone()
+    if int(row["n"] if hasattr(row, "keys") else row[0]) == 0:
+        name, pct, start, end = SEED_PROMO
+        cur.execute(f"INSERT INTO promotions (name, percent, starts_at, ends_at, plan_keys, active, created_by) "
+                    f"VALUES ({p}, {p}, {p}, {p}, NULL, 1, 'seed')", (name, pct, start, end))
 
 
 def _add_col(cur, table, col, defn):
@@ -1906,10 +1994,11 @@ def submit_payment_proof(payment_id: str, reference: str, image_url: str | None)
 
 
 def _expiry_for_plan(plan: str):
-    """Shared by admin_approve_subscription and admin_grant_subscription."""
+    """Shared by admin_approve_subscription and admin_grant_subscription.
+    Uses the plan's length now (plans are never deleted, only hidden)."""
     from datetime import datetime, timedelta
-    from payments import PLANS
-    days = PLANS[plan]["days"]
+    import payments
+    days = payments.plan_days(plan)
     return datetime.utcnow() + timedelta(days=days) if days else None
 
 
@@ -2129,6 +2218,52 @@ def get_admin_usernames() -> list[str]:
 # ── Account deletion (Play Store requirement) ─────────────────────────────────
 
 # Tables whose rows belong to one user and are deleted with the account.
+
+
+# ── Plans and sales (payments.py) ─────────────────────────────────────────────
+
+def get_plan_rows() -> list[dict]:
+    return fetchall("SELECT * FROM plans ORDER BY sort, key")
+
+
+def insert_plan(key: str, label: str, usd: float, days: int | None, period: str,
+                badge: str | None, sort: int, active: bool):
+    execute("INSERT INTO plans (key, label, usd, days, period, badge, sort, active) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (key, label, usd, days, period, badge, sort, 1 if active else 0))
+
+
+def update_plan(key: str, fields: dict):
+    allowed = ("label", "usd", "days", "period", "badge", "sort", "active")
+    sets = [(k, (1 if v else 0) if k == "active" else v) for k, v in fields.items() if k in allowed]
+    if not sets:
+        return
+    execute(f"UPDATE plans SET {', '.join(f'{k} = ?' for k, _ in sets)}, updated_at = CURRENT_TIMESTAMP "
+            "WHERE key = ?", (*[v for _, v in sets], key))
+
+
+def get_promotion_rows() -> list[dict]:
+    return fetchall("SELECT * FROM promotions ORDER BY starts_at DESC, id DESC")
+
+
+def insert_promotion(name: str, percent: int, starts_at, ends_at, plan_keys: str | None,
+                     created_by: str) -> int:
+    with get_conn() as (conn, cur):
+        return _insert_returning_id(
+            cur,
+            "INSERT INTO promotions (name, percent, starts_at, ends_at, plan_keys, active, created_by) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?)",
+            (name, percent, starts_at, ends_at, plan_keys, created_by))
+
+
+def update_promotion(promo_id: int, fields: dict):
+    allowed = ("name", "percent", "starts_at", "ends_at", "plan_keys", "active")
+    sets = [(k, (1 if v else 0) if k == "active" else v) for k, v in fields.items() if k in allowed]
+    if not sets:
+        return
+    execute(f"UPDATE promotions SET {', '.join(f'{k} = ?' for k, _ in sets)} WHERE id = ?",
+            (*[v for _, v in sets], promo_id))
+
 
 # ── Referral partners ─────────────────────────────────────────────────────────
 # See partners.py. A partner applies, an admin approves and a code is issued.

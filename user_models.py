@@ -229,6 +229,10 @@ def reset_password(req: ResetPasswordRequest):
     if not row:
         raise HTTPException(status_code=400, detail="Invalid or expired code.")
 
+    # The app signs in with Firebase, so the new password has to be set
+    # there first. If that fails, change nothing and let them retry with
+    # the same code.
+    _sync_firebase_password(req.username, req.new_password, email_verified=True)
     db.set_password(req.username, get_password_hash(req.new_password))
     db.mark_password_reset_used(row["id"])
     reset_password_limiter.reset(req.username.lower())
@@ -249,9 +253,34 @@ def change_password(req: ChangePasswordRequest, user: User = Depends(get_current
     if not verify_password(req.current_password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Current password is incorrect.")
 
+    _sync_firebase_password(user.username, req.new_password)
     db.set_password(user.username, get_password_hash(req.new_password))
     change_password_limiter.reset(user.username.lower())
     return {"ok": True}
+
+
+def set_firebase_password(email: str, password: str, email_verified: bool = False):
+    """Set the Firebase password the app signs in with, creating the Firebase
+    account if this user never had one. Raises on failure."""
+    from firebase_admin import auth as fb_auth
+    _get_firebase_app()
+    try:
+        fb_user = fb_auth.get_user_by_email(email)
+        fb_auth.update_user(fb_user.uid, password=password)
+    except fb_auth.UserNotFoundError:
+        fb_auth.create_user(email=email, password=password, email_verified=email_verified)
+
+
+def _sync_firebase_password(email: str, password: str, email_verified: bool = False):
+    """Password reset and change used to update only our database while the
+    app signs in with Firebase, so the new password never worked. Now both
+    change together, Firebase first."""
+    try:
+        set_firebase_password(email, password, email_verified)
+    except Exception as e:
+        logger.error(f"Firebase password update failed for {email}: {e}")
+        raise HTTPException(status_code=503, detail="We couldn't update your password right now. "
+                                                    "Please try again in a moment.")
 
 
 def _get_firebase_app():
