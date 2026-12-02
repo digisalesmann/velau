@@ -196,6 +196,13 @@ def get_ticket(ticket_id: int, user=Depends(get_current_user)):
             out["context"] = json.loads(t.get("context_json") or "{}")
         except Exception:
             out["context"] = {}
+        # The account as it is right now. The snapshot above is from when the
+        # conversation started and can be out of date (a plan approved, Deriv
+        # connected or the bot switched on since).
+        try:
+            out["account_now"] = db.get_user_support_snapshot(t["username"])
+        except Exception as e:
+            logger.warning(f"Support live account lookup failed for {t['username']}: {e}")
     return out
 
 

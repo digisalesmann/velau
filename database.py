@@ -1705,7 +1705,7 @@ def get_user_support_snapshot(username: str) -> dict:
     """What support needs to know about the account, read from our own
     records at the moment the conversation starts."""
     u = fetchone("SELECT username, display_name, bot_enabled, trade_account_type, risk_pct, "
-                 "daily_loss_pct, practice_balance, deriv_token, created_at FROM users WHERE username = ?",
+                 "daily_loss_pct, practice_balance, deriv_token, created_at, is_admin FROM users WHERE username = ?",
                  (username,)) or {}
     sub = get_active_subscription(username)
     risk = fetchone("SELECT circuit_broken FROM user_risk_state WHERE username = ?", (username,)) or {}
@@ -1713,6 +1713,8 @@ def get_user_support_snapshot(username: str) -> dict:
                         (username,)) or {}
     return {
         "display_name":    u.get("display_name"),
+        # Admins have full access without a subscription record.
+        "is_admin":        bool(u.get("is_admin")),
         "joined":          str(u.get("created_at")) if u.get("created_at") else None,
         "plan":            sub["plan"] if sub else None,
         "plan_expires":    str(sub.get("expires_at")) if sub and sub.get("expires_at") else None,

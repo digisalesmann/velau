@@ -153,3 +153,21 @@ def test_deleting_the_account_deletes_conversations():
     db.delete_user_account(u)
     assert db.get_support_ticket(tid) is None
     assert db.get_support_messages(tid) == []
+
+
+def test_admin_sees_current_account_state():
+    """Details change after the conversation starts: the admin view shows
+    the live state alongside the snapshot."""
+    u, h = _user()
+    _, ah = _user(admin=True)
+    tid = _open(h).json()["id"]
+    db.save_deriv_token(u, "tok-123", "CR1")
+    db.set_user_bot_enabled(u, True)
+    db.admin_grant_subscription(u, "monthly")
+    full = client.get(f"/support/tickets/{tid}", headers=ah).json()
+    assert full["context"]["account"]["deriv_connected"] is False       # at the time
+    now = full["account_now"]
+    assert now["deriv_connected"] is True and now["bot_enabled"] is True
+    assert now["plan"] == "monthly" and now["is_admin"] is False
+    assert "account_now" not in client.get(f"/support/tickets/{tid}", headers=h).json()
+
