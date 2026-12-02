@@ -190,6 +190,8 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(users_router)
 from support import router as support_router
 app.include_router(support_router)
+import partners
+app.include_router(partners.router)
 
 
 @app.middleware("http")
@@ -1835,6 +1837,7 @@ def admin_grant(req: AdminGrantRequest, user=Depends(_require_admin)):
 @app.post("/admin/revoke")
 def admin_revoke(req: AdminRevokeRequest, user=Depends(_require_admin)):
     db.admin_revoke_subscription(req.sub_id)
+    partners.on_subscription_revoked(req.sub_id)
     logger.info(f"Admin {user.username} revoked subscription {req.sub_id}")
     return {"ok": True}
 
@@ -1981,6 +1984,8 @@ async def admin_approve_subscription(req: AdminSubActionRequest, user=Depends(_r
         raise HTTPException(status_code=400, detail=f"Cannot approve a {sub['status']} payment.")
     (await asyncio.to_thread(db.admin_approve_subscription, req.sub_id, sub["plan"], user.username))
     logger.info(f"Admin {user.username} approved subscription {req.sub_id} ({sub['username']}, {sub['plan']})")
+    # Referral partner commission, if this user was referred. Never raises.
+    await asyncio.to_thread(partners.on_subscription_approved, req.sub_id)
     try:
         await asyncio.to_thread(
             notif.notify_user,

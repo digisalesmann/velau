@@ -426,6 +426,70 @@ def init_db():
             cur.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets (username)")
             cur.execute("ALTER TABLE support_tickets ENABLE ROW LEVEL SECURITY")
             cur.execute("ALTER TABLE support_messages ENABLE ROW LEVEL SECURITY")
+            # Referral partners (partners.py).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partners (
+                    username        TEXT PRIMARY KEY,
+                    status          TEXT NOT NULL DEFAULT 'pending',
+                    code            TEXT UNIQUE,
+                    full_name       TEXT NOT NULL,
+                    phone           TEXT NOT NULL,
+                    promote         TEXT DEFAULT NULL,
+                    payout_method   TEXT DEFAULT NULL,
+                    payout_details  TEXT DEFAULT NULL,
+                    rate            REAL NOT NULL DEFAULT 0.5,
+                    terms_version   TEXT NOT NULL,
+                    accepted_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    applied_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at     TIMESTAMP DEFAULT NULL,
+                    reviewed_by     TEXT DEFAULT NULL,
+                    review_note     TEXT DEFAULT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS referrals (
+                    referred_username  TEXT PRIMARY KEY,
+                    partner_username   TEXT NOT NULL,
+                    source             TEXT NOT NULL,
+                    created_by         TEXT DEFAULT NULL,
+                    created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partner_commissions (
+                    id                 SERIAL PRIMARY KEY,
+                    subscription_id    INTEGER NOT NULL UNIQUE,
+                    partner_username   TEXT NOT NULL,
+                    referred_username  TEXT NOT NULL,
+                    plan               TEXT NOT NULL,
+                    amount_paid        REAL NOT NULL,
+                    currency           TEXT NOT NULL,
+                    price_usd          REAL DEFAULT NULL,
+                    rate               REAL NOT NULL,
+                    commission         REAL NOT NULL,
+                    commission_usd     REAL DEFAULT NULL,
+                    status             TEXT NOT NULL DEFAULT 'owed',
+                    payout_id          INTEGER DEFAULT NULL,
+                    void_reason        TEXT DEFAULT NULL,
+                    created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partner_payouts (
+                    id                SERIAL PRIMARY KEY,
+                    partner_username  TEXT NOT NULL,
+                    currency          TEXT NOT NULL,
+                    amount            REAL NOT NULL,
+                    commission_count  INTEGER NOT NULL,
+                    reference         TEXT DEFAULT NULL,
+                    created_by        TEXT NOT NULL,
+                    created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_referrals_partner ON referrals (partner_username)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_commissions_partner ON partner_commissions (partner_username)")
+            for t in ("partners", "referrals", "partner_commissions", "partner_payouts"):
+                cur.execute(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
                     cur.execute("SAVEPOINT add_col")
@@ -672,6 +736,67 @@ def init_db():
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_support_messages_ticket ON support_messages (ticket_id)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets (username)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partners (
+                    username        TEXT PRIMARY KEY,
+                    status          TEXT NOT NULL DEFAULT 'pending',
+                    code            TEXT UNIQUE,
+                    full_name       TEXT NOT NULL,
+                    phone           TEXT NOT NULL,
+                    promote         TEXT DEFAULT NULL,
+                    payout_method   TEXT DEFAULT NULL,
+                    payout_details  TEXT DEFAULT NULL,
+                    rate            REAL NOT NULL DEFAULT 0.5,
+                    terms_version   TEXT NOT NULL,
+                    accepted_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    applied_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at     DATETIME DEFAULT NULL,
+                    reviewed_by     TEXT DEFAULT NULL,
+                    review_note     TEXT DEFAULT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS referrals (
+                    referred_username  TEXT PRIMARY KEY,
+                    partner_username   TEXT NOT NULL,
+                    source             TEXT NOT NULL,
+                    created_by         TEXT DEFAULT NULL,
+                    created_at         DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partner_commissions (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subscription_id    INTEGER NOT NULL UNIQUE,
+                    partner_username   TEXT NOT NULL,
+                    referred_username  TEXT NOT NULL,
+                    plan               TEXT NOT NULL,
+                    amount_paid        REAL NOT NULL,
+                    currency           TEXT NOT NULL,
+                    price_usd          REAL DEFAULT NULL,
+                    rate               REAL NOT NULL,
+                    commission         REAL NOT NULL,
+                    commission_usd     REAL DEFAULT NULL,
+                    status             TEXT NOT NULL DEFAULT 'owed',
+                    payout_id          INTEGER DEFAULT NULL,
+                    void_reason        TEXT DEFAULT NULL,
+                    created_at         DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS partner_payouts (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    partner_username  TEXT NOT NULL,
+                    currency          TEXT NOT NULL,
+                    amount            REAL NOT NULL,
+                    commission_count  INTEGER NOT NULL,
+                    reference         TEXT DEFAULT NULL,
+                    created_by        TEXT NOT NULL,
+                    created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_referrals_partner ON referrals (partner_username)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_commissions_partner ON partner_commissions (partner_username)")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
 
@@ -2004,6 +2129,199 @@ def get_admin_usernames() -> list[str]:
 # ── Account deletion (Play Store requirement) ─────────────────────────────────
 
 # Tables whose rows belong to one user and are deleted with the account.
+
+# ── Referral partners ─────────────────────────────────────────────────────────
+# See partners.py. A partner applies, an admin approves and a code is issued.
+# A user can be linked to one partner (by code, install link or by an admin).
+# Every paid subscription a linked user has approved earns the partner a
+# commission of the amount actually paid, recorded in that currency.
+
+def get_partner(username: str) -> dict | None:
+    return fetchone("SELECT * FROM partners WHERE username = ?", (username,))
+
+
+def get_partner_by_code(code: str) -> dict | None:
+    return fetchone("SELECT * FROM partners WHERE code = ?", ((code or "").strip().upper(),))
+
+
+def upsert_partner_application(username: str, full_name: str, phone: str, promote: str | None,
+                               payout_method: str | None, payout_details: str | None,
+                               terms_version: str):
+    """New application, or a re-application after a decline (back to pending)."""
+    if get_partner(username):
+        execute("UPDATE partners SET status = 'pending', full_name = ?, phone = ?, promote = ?, "
+                "payout_method = ?, payout_details = ?, terms_version = ?, "
+                "accepted_at = CURRENT_TIMESTAMP, applied_at = CURRENT_TIMESTAMP, "
+                "reviewed_at = NULL, reviewed_by = NULL, review_note = NULL WHERE username = ?",
+                (full_name, phone, promote, payout_method, payout_details, terms_version, username))
+    else:
+        execute("INSERT INTO partners (username, status, full_name, phone, promote, payout_method, "
+                "payout_details, terms_version) VALUES (?, 'pending', ?, ?, ?, ?, ?, ?)",
+                (username, full_name, phone, promote, payout_method, payout_details, terms_version))
+
+
+def set_partner_payout_details(username: str, method: str, details: str):
+    execute("UPDATE partners SET payout_method = ?, payout_details = ? WHERE username = ?",
+            (method, details, username))
+
+
+def review_partner(username: str, status: str, admin: str, note: str | None = None,
+                   code: str | None = None):
+    if code:
+        execute("UPDATE partners SET status = ?, code = COALESCE(code, ?), reviewed_at = CURRENT_TIMESTAMP, "
+                "reviewed_by = ?, review_note = ? WHERE username = ?",
+                (status, code, admin, note, username))
+    else:
+        execute("UPDATE partners SET status = ?, reviewed_at = CURRENT_TIMESTAMP, reviewed_by = ?, "
+                "review_note = ? WHERE username = ?", (status, admin, note, username))
+
+
+def get_referral(referred_username: str) -> dict | None:
+    return fetchone("SELECT * FROM referrals WHERE referred_username = ?", (referred_username,))
+
+
+def set_referral(referred_username: str, partner_username: str, source: str,
+                 created_by: str | None = None, replace: bool = False) -> bool:
+    """Link a user to a partner. Without replace, an existing link wins."""
+    existing = get_referral(referred_username)
+    if existing and not replace:
+        return False
+    if existing:
+        execute("UPDATE referrals SET partner_username = ?, source = ?, created_by = ?, "
+                "created_at = CURRENT_TIMESTAMP WHERE referred_username = ?",
+                (partner_username, source, created_by, referred_username))
+    else:
+        execute("INSERT INTO referrals (referred_username, partner_username, source, created_by) "
+                "VALUES (?, ?, ?, ?)", (referred_username, partner_username, source, created_by))
+    return True
+
+
+def remove_referral(referred_username: str):
+    execute("DELETE FROM referrals WHERE referred_username = ?", (referred_username,))
+
+
+def has_paid_subscription(username: str) -> bool:
+    """Any payment approved before (free grants don't count)."""
+    row = fetchone("SELECT 1 FROM subscriptions WHERE username = ? AND status IN ('active', 'expired') "
+                   "AND COALESCE(pay_amount, 0) > 0 AND pay_currency <> 'manual' LIMIT 1", (username,))
+    return row is not None
+
+
+def get_partner_referrals(partner_username: str) -> list[dict]:
+    """Each referred user with their latest paid plan, if any."""
+    rows = fetchall("SELECT referred_username, source, created_at FROM referrals "
+                    "WHERE partner_username = ? ORDER BY created_at DESC", (partner_username,))
+    for r in rows:
+        sub = get_active_subscription(r["referred_username"])
+        paid = sub and float(sub.get("pay_amount") or 0) > 0 and sub.get("pay_currency") != "manual"
+        r["plan"] = sub["plan"] if paid else None
+        r["subscribed"] = bool(paid)
+        r["ever_paid"] = bool(paid) or has_paid_subscription(r["referred_username"])
+    return rows
+
+
+def record_partner_commission(sub: dict, currency: str) -> dict | None:
+    """Commission for one approved, paid subscription of a referred user.
+    Idempotent on the subscription id. Returns the new row, or None."""
+    amount = float(sub.get("pay_amount") or 0)
+    if amount <= 0 or sub.get("pay_currency") == "manual":
+        return None
+    ref = get_referral(sub["username"])
+    if not ref:
+        return None
+    partner = get_partner(ref["partner_username"])
+    if not partner or partner["status"] != "approved":
+        return None
+    rate = float(partner.get("rate") or 0.5)
+    price_usd = float(sub.get("price_usd") or 0) or None
+    commission = round(amount * rate, 2)
+    commission_usd = round(price_usd * rate, 2) if price_usd else None
+    p = _ph()
+    with get_conn() as (conn, cur):
+        cur.execute(f"SELECT 1 FROM partner_commissions WHERE subscription_id = {p}", (sub["id"],))
+        if cur.fetchone():
+            return None
+        cid = _insert_returning_id(
+            cur,
+            "INSERT INTO partner_commissions (subscription_id, partner_username, referred_username, plan, "
+            "amount_paid, currency, price_usd, rate, commission, commission_usd) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sub["id"], partner["username"], sub["username"], sub["plan"], amount, currency,
+             price_usd, rate, commission, commission_usd))
+    return {"id": cid, "partner_username": partner["username"], "commission": commission,
+            "currency": currency, "plan": sub["plan"]}
+
+
+def void_partner_commission(commission_id: int, reason: str) -> bool:
+    """Only commissions not yet paid can be voided."""
+    row = fetchone("SELECT status FROM partner_commissions WHERE id = ?", (commission_id,))
+    if not row or row["status"] != "owed":
+        return False
+    execute("UPDATE partner_commissions SET status = 'void', void_reason = ? WHERE id = ?",
+            (reason, commission_id))
+    return True
+
+
+def void_commission_for_subscription(sub_id: int, reason: str):
+    execute("UPDATE partner_commissions SET status = 'void', void_reason = ? "
+            "WHERE subscription_id = ? AND status = 'owed'", (reason, sub_id))
+
+
+def get_partner_commissions(partner_username: str, limit: int = 200) -> list[dict]:
+    return fetchall("SELECT * FROM partner_commissions WHERE partner_username = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?", (partner_username, limit))
+
+
+def get_partner_payouts(partner_username: str) -> list[dict]:
+    return fetchall("SELECT * FROM partner_payouts WHERE partner_username = ? "
+                    "ORDER BY created_at DESC, id DESC", (partner_username,))
+
+
+def partner_totals(partner_username: str) -> dict:
+    """{'owed': {cur: amount}, 'paid': {cur: amount}}"""
+    rows = fetchall("SELECT status, currency, SUM(commission) AS total, COUNT(*) AS n "
+                    "FROM partner_commissions WHERE partner_username = ? AND status IN ('owed', 'paid') "
+                    "GROUP BY status, currency", (partner_username,))
+    out = {"owed": {}, "paid": {}}
+    for r in rows:
+        out[r["status"]][r["currency"]] = round(float(r["total"] or 0), 2)
+    return out
+
+
+def record_partner_payout(partner_username: str, currency: str, reference: str | None,
+                          admin: str) -> dict | None:
+    """Mark everything owed in one currency as paid, as one payout."""
+    p = _ph()
+    with get_conn() as (conn, cur):
+        cur.execute(f"SELECT id, commission FROM partner_commissions WHERE partner_username = {p} "
+                    f"AND currency = {p} AND status = 'owed'", (partner_username, currency))
+        rows = cur.fetchall()
+        if not rows:
+            return None
+        rows = [dict(r) for r in rows]
+        amount = round(sum(float(r["commission"]) for r in rows), 2)
+        pid = _insert_returning_id(
+            cur,
+            "INSERT INTO partner_payouts (partner_username, currency, amount, commission_count, "
+            "reference, created_by) VALUES (?, ?, ?, ?, ?, ?)",
+            (partner_username, currency, amount, len(rows), reference, admin))
+        ids = [r["id"] for r in rows]
+        cur.execute(f"UPDATE partner_commissions SET status = 'paid', payout_id = {p} "
+                    f"WHERE id IN ({', '.join([p] * len(ids))})", (pid, *ids))
+    return {"id": pid, "amount": amount, "currency": currency, "count": len(rows)}
+
+
+def admin_list_partners() -> list[dict]:
+    rows = fetchall("SELECT username, status, code, full_name, phone, promote, payout_method, rate, "
+                    "applied_at, reviewed_at, review_note FROM partners ORDER BY applied_at DESC")
+    counts = {r["partner_username"]: int(r["n"]) for r in
+              fetchall("SELECT partner_username, COUNT(*) AS n FROM referrals GROUP BY partner_username")}
+    for r in rows:
+        r["referrals"] = counts.get(r["username"], 0)
+        r.update(partner_totals(r["username"]))
+    return rows
+
+
 _USER_TABLES = ("fcm_tokens", "user_risk_state", "password_resets",
                 "trend_positions", "trend_entry_skips", "trend_account_snapshots",
                 "subscription_cover_awards", "support_messages", "support_tickets",
@@ -2021,6 +2339,17 @@ def delete_user_account(username: str):
         for table in _USER_TABLES:
             cur.execute(f"DELETE FROM {table} WHERE username = {p}", (username,))
         cur.execute(f"UPDATE subscriptions SET username = {p} WHERE username = {p}",
+                    (anon, username))
+        # Partner programme: drop the partner profile and links; keep
+        # commission and payout records for accounting, without the email.
+        cur.execute(f"DELETE FROM partners WHERE username = {p}", (username,))
+        cur.execute(f"DELETE FROM referrals WHERE referred_username = {p} OR partner_username = {p}",
+                    (username, username))
+        cur.execute(f"UPDATE partner_commissions SET partner_username = {p} WHERE partner_username = {p}",
+                    (anon, username))
+        cur.execute(f"UPDATE partner_commissions SET referred_username = {p} WHERE referred_username = {p}",
+                    (anon, username))
+        cur.execute(f"UPDATE partner_payouts SET partner_username = {p} WHERE partner_username = {p}",
                     (anon, username))
         cur.execute(f"DELETE FROM users WHERE username = {p}", (username,))
 
