@@ -357,6 +357,75 @@ def init_db():
                     PRIMARY KEY (contract_id, username)
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trend_entry_skips (
+                    username    TEXT NOT NULL,
+                    bar_epoch   BIGINT NOT NULL,
+                    reason      TEXT NOT NULL,
+                    detail      TEXT DEFAULT NULL,
+                    created_at  BIGINT NOT NULL,
+                    PRIMARY KEY (username, bar_epoch)
+                )
+            """)
+            # Supabase exposes the public schema over its API: with RLS on and
+            # no policy, only the app (the table's owner) can read it.
+            cur.execute("ALTER TABLE trend_entry_skips ENABLE ROW LEVEL SECURITY")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trend_account_snapshots (
+                    username     TEXT NOT NULL,
+                    bar_epoch    BIGINT NOT NULL,
+                    is_virtual   BOOLEAN NOT NULL,
+                    balance      REAL NOT NULL,
+                    risk_pct     REAL NOT NULL,
+                    created_at   BIGINT NOT NULL,
+                    PRIMARY KEY (username, bar_epoch)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS subscription_cover_awards (
+                    subscription_id  INTEGER PRIMARY KEY,
+                    username         TEXT NOT NULL,
+                    kind             TEXT NOT NULL,
+                    days             INTEGER NOT NULL,
+                    reason           TEXT NOT NULL,
+                    period_start     TIMESTAMP NOT NULL,
+                    period_end       TIMESTAMP NOT NULL,
+                    new_expires_at   TIMESTAMP DEFAULT NULL,
+                    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("ALTER TABLE trend_account_snapshots ENABLE ROW LEVEL SECURITY")
+            cur.execute("ALTER TABLE subscription_cover_awards ENABLE ROW LEVEL SECURITY")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS support_tickets (
+                    id            SERIAL PRIMARY KEY,
+                    username      TEXT NOT NULL,
+                    subject       TEXT NOT NULL,
+                    category      TEXT NOT NULL,
+                    status        TEXT NOT NULL DEFAULT 'open',
+                    context_json  TEXT DEFAULT NULL,
+                    user_unread   INTEGER NOT NULL DEFAULT 0,
+                    admin_unread  INTEGER NOT NULL DEFAULT 0,
+                    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS support_messages (
+                    id               SERIAL PRIMARY KEY,
+                    ticket_id        INTEGER NOT NULL,
+                    username         TEXT NOT NULL,
+                    sender           TEXT NOT NULL,
+                    author           TEXT NOT NULL,
+                    body             TEXT NOT NULL,
+                    attachment_path  TEXT DEFAULT NULL,
+                    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_support_messages_ticket ON support_messages (ticket_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets (username)")
+            cur.execute("ALTER TABLE support_tickets ENABLE ROW LEVEL SECURITY")
+            cur.execute("ALTER TABLE support_messages ENABLE ROW LEVEL SECURITY")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
                     cur.execute("SAVEPOINT add_col")
@@ -541,6 +610,68 @@ def init_db():
                     PRIMARY KEY (contract_id, username)
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trend_entry_skips (
+                    username    TEXT NOT NULL,
+                    bar_epoch   INTEGER NOT NULL,
+                    reason      TEXT NOT NULL,
+                    detail      TEXT DEFAULT NULL,
+                    created_at  INTEGER NOT NULL,
+                    PRIMARY KEY (username, bar_epoch)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trend_account_snapshots (
+                    username     TEXT NOT NULL,
+                    bar_epoch    INTEGER NOT NULL,
+                    is_virtual   INTEGER NOT NULL,
+                    balance      REAL NOT NULL,
+                    risk_pct     REAL NOT NULL,
+                    created_at   INTEGER NOT NULL,
+                    PRIMARY KEY (username, bar_epoch)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS subscription_cover_awards (
+                    subscription_id  INTEGER PRIMARY KEY,
+                    username         TEXT NOT NULL,
+                    kind             TEXT NOT NULL,
+                    days             INTEGER NOT NULL,
+                    reason           TEXT NOT NULL,
+                    period_start     DATETIME NOT NULL,
+                    period_end       DATETIME NOT NULL,
+                    new_expires_at   DATETIME DEFAULT NULL,
+                    created_at       DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS support_tickets (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username      TEXT NOT NULL,
+                    subject       TEXT NOT NULL,
+                    category      TEXT NOT NULL,
+                    status        TEXT NOT NULL DEFAULT 'open',
+                    context_json  TEXT DEFAULT NULL,
+                    user_unread   INTEGER NOT NULL DEFAULT 0,
+                    admin_unread  INTEGER NOT NULL DEFAULT 0,
+                    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS support_messages (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id        INTEGER NOT NULL,
+                    username         TEXT NOT NULL,
+                    sender           TEXT NOT NULL,
+                    author           TEXT NOT NULL,
+                    body             TEXT NOT NULL,
+                    attachment_path  TEXT DEFAULT NULL,
+                    created_at       DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_support_messages_ticket ON support_messages (ticket_id)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets (username)")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
 
@@ -1107,6 +1238,298 @@ def get_trend_positions_by_bar(username: str) -> dict[int, list[dict]]:
     return out
 
 
+# ── Why a trend signal didn't trade, per account ──────────────────────────────
+# Written by the bot when a BUY/SELL bar opened nothing for an account, so the
+# app can say why ("already in this trade", "no balance", ...) instead of a
+# bare "Not executed". Display only: nothing reads it back to make decisions.
+
+def record_trend_entry_skip(username: str, bar_epoch: int, reason: str,
+                            detail: str | None, at: int):
+    if _USE_POSTGRES:
+        sql = ("INSERT INTO trend_entry_skips (username, bar_epoch, reason, detail, created_at) "
+               "VALUES (?, ?, ?, ?, ?) ON CONFLICT (username, bar_epoch) DO UPDATE "
+               "SET reason = EXCLUDED.reason, detail = EXCLUDED.detail, created_at = EXCLUDED.created_at")
+    else:
+        sql = ("INSERT OR REPLACE INTO trend_entry_skips (username, bar_epoch, reason, detail, created_at) "
+               "VALUES (?, ?, ?, ?, ?)")
+    execute(sql, (username, int(bar_epoch), reason, detail, int(at)))
+
+
+def get_trend_entry_skips(username: str) -> dict[int, dict]:
+    return {int(r["bar_epoch"]): r for r in fetchall(
+        "SELECT bar_epoch, reason, detail FROM trend_entry_skips WHERE username = ?", (username,))}
+
+
+# ── Subscription cover (subscription_cover.py) ───────────────────────────────
+
+def record_trend_account_snapshot(username: str, bar_epoch: int, is_virtual: bool,
+                                  balance: float, risk_pct: float, at: int):
+    """The account the bot was about to trade for a BUY/SELL bar. Used only
+    to check Red Year Cover conditions (real account, funded, default risk)."""
+    if _USE_POSTGRES:
+        sql = ("INSERT INTO trend_account_snapshots (username, bar_epoch, is_virtual, balance, risk_pct, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (username, bar_epoch) DO NOTHING")
+    else:
+        sql = ("INSERT OR IGNORE INTO trend_account_snapshots (username, bar_epoch, is_virtual, balance, risk_pct, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?)")
+    execute(sql, (username, int(bar_epoch), bool(is_virtual), float(balance), float(risk_pct), int(at)))
+
+
+def get_trend_account_snapshots(username: str, start_epoch: int, end_epoch: int) -> dict[int, dict]:
+    return {int(r["bar_epoch"]): r for r in fetchall(
+        "SELECT bar_epoch, is_virtual, balance, risk_pct FROM trend_account_snapshots "
+        "WHERE username = ? AND bar_epoch >= ? AND bar_epoch < ?",
+        (username, int(start_epoch), int(end_epoch)))}
+
+
+def get_trade_signal_bars(start, end) -> list[int]:
+    """Distinct 4H bars with a BUY/SELL trend signal saved in [start, end)
+    (naive UTC datetimes)."""
+    import json as _json
+    bars = set()
+    for r in fetchall(
+        "SELECT timestamp, features_json FROM signals WHERE type IN ('BUY', 'SELL') "
+        "AND timestamp >= ? AND timestamp < ?", (start, end)):
+        try:
+            bars.add(int(_json.loads(r.get("features_json") or "{}")["bar_epoch"]))
+        except Exception:
+            continue                      # legacy (pre-trend) signal, no bar
+    return sorted(bars)
+
+
+def get_trend_positions_between(username: str, start_epoch: int, end_epoch: int) -> list[dict]:
+    """This user's trend positions open at any time in [start, end)."""
+    return fetchall(
+        "SELECT sleeve, opened_at, closed_at, pnl, exit_reason, status FROM trend_positions "
+        "WHERE username = ? AND opened_at < ? AND (closed_at IS NULL OR closed_at >= ?)",
+        (username, int(end_epoch), int(start_epoch)))
+
+
+def get_cover_candidates(now, grace_days: int, not_before) -> list[dict]:
+    """Paid monthly/yearly subscriptions that ended in the last `grace_days`
+    and haven't been checked yet. Manual grants (price 0) never qualify."""
+    from datetime import timedelta
+    return fetchall(
+        """SELECT s.* FROM subscriptions s
+           LEFT JOIN subscription_cover_awards a ON a.subscription_id = s.id
+           WHERE a.subscription_id IS NULL
+             AND s.status = 'active'
+             AND s.plan IN ('monthly', 'yearly')
+             AND COALESCE(s.price_usd, 0) > 0
+             AND s.expires_at IS NOT NULL
+             AND s.expires_at <= ? AND s.expires_at > ?
+             AND s.expires_at >= ?""",
+        (now, now - timedelta(days=grace_days), not_before))
+
+
+def apply_cover_decision(sub: dict, kind: str, days: int, reason: str,
+                         period_start, period_end, now) -> object | None:
+    """Records the decision for this paid period (once: the subscription id
+    is the key) and, when days > 0, extends the user's access by that many
+    days. Returns the new expiry, or None when nothing was extended or the
+    period had already been decided."""
+    from datetime import timedelta
+    p = _ph()
+    with get_conn() as (conn, cur):
+        if _USE_POSTGRES:
+            cur.execute(
+                f"""INSERT INTO subscription_cover_awards
+                    (subscription_id, username, kind, days, reason, period_start, period_end)
+                    VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+                    ON CONFLICT (subscription_id) DO NOTHING""",
+                (sub["id"], sub["username"], kind, int(days), reason, period_start, period_end))
+        else:
+            cur.execute(
+                f"""INSERT OR IGNORE INTO subscription_cover_awards
+                    (subscription_id, username, kind, days, reason, period_start, period_end)
+                    VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})""",
+                (sub["id"], sub["username"], kind, int(days), reason, period_start, period_end))
+        if cur.rowcount != 1 or days <= 0:
+            return None
+        # Extend whichever active subscription runs latest (the user may have
+        # renewed already), from its expiry, or from now if it has lapsed.
+        cur.execute(
+            f"""SELECT id, expires_at FROM subscriptions
+                WHERE username = {p} AND status = 'active' AND expires_at IS NOT NULL
+                ORDER BY expires_at DESC LIMIT 1""", (sub["username"],))
+        row = cur.fetchone()
+        target = dict(row) if row else {"id": sub["id"], "expires_at": sub["expires_at"]}
+        base = target["expires_at"]
+        if isinstance(base, str):
+            from datetime import datetime as _dt
+            base = _dt.fromisoformat(base.replace(" ", "T").split("+")[0])
+        new_exp = max(base, now) + timedelta(days=int(days))
+        cur.execute(f"UPDATE subscriptions SET expires_at = {p} WHERE id = {p}",
+                    (new_exp, target["id"]))
+        cur.execute(f"UPDATE subscription_cover_awards SET new_expires_at = {p} WHERE subscription_id = {p}",
+                    (new_exp, sub["id"]))
+        return new_exp
+
+
+def get_cover_awards(username: str | None = None) -> list[dict]:
+    if username:
+        return fetchall("SELECT * FROM subscription_cover_awards WHERE username = ? "
+                        "ORDER BY created_at DESC", (username,))
+    return fetchall("SELECT * FROM subscription_cover_awards ORDER BY created_at DESC")
+
+
+# ── Support conversations (support.py) ──────────────────────────────────────
+# A ticket is one conversation between a user and the Velau team. Status:
+# "open" (waiting on us), "awaiting_user" (we replied), "resolved".
+# user_unread / admin_unread count messages the other side hasn't seen.
+
+def _insert_returning_id(cur, sql: str, params: tuple) -> int:
+    if _USE_POSTGRES:
+        cur.execute(sql.replace("?", "%s") + " RETURNING id", params)
+        return int(cur.fetchone()["id"])
+    cur.execute(sql, params)
+    return int(cur.lastrowid)
+
+
+def create_support_ticket(username: str, subject: str, category: str, context_json: str | None,
+                          body: str, attachment_path: str | None) -> int:
+    """A new conversation with its first message, in one transaction."""
+    with get_conn() as (conn, cur):
+        tid = _insert_returning_id(
+            cur,
+            "INSERT INTO support_tickets (username, subject, category, status, context_json, admin_unread) "
+            "VALUES (?, ?, ?, 'open', ?, 1)",
+            (username, subject, category, context_json))
+        _insert_returning_id(
+            cur,
+            "INSERT INTO support_messages (ticket_id, username, sender, author, body, attachment_path) "
+            "VALUES (?, ?, 'user', ?, ?, ?)",
+            (tid, username, username, body, attachment_path))
+        return tid
+
+
+def add_support_message(ticket_id: int, owner: str, sender: str, author: str, body: str,
+                        attachment_path: str | None) -> int:
+    """sender is 'user' or 'admin'. A user message (re)opens the ticket for
+    us; an admin reply hands it back to the user."""
+    p = _ph()
+    with get_conn() as (conn, cur):
+        mid = _insert_returning_id(
+            cur,
+            "INSERT INTO support_messages (ticket_id, username, sender, author, body, attachment_path) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (ticket_id, owner, sender, author, body, attachment_path))
+        if sender == "admin":
+            cur.execute(f"UPDATE support_tickets SET status = 'awaiting_user', user_unread = user_unread + 1, "
+                        f"updated_at = CURRENT_TIMESTAMP WHERE id = {p}", (ticket_id,))
+        else:
+            cur.execute(f"UPDATE support_tickets SET status = 'open', admin_unread = admin_unread + 1, "
+                        f"updated_at = CURRENT_TIMESTAMP WHERE id = {p}", (ticket_id,))
+        return mid
+
+
+_TICKET_LIST_SQL = """
+    SELECT t.id, t.username, t.subject, t.category, t.status, t.user_unread, t.admin_unread,
+           t.created_at, t.updated_at,
+           (SELECT m.body FROM support_messages m WHERE m.ticket_id = t.id
+             ORDER BY m.id DESC LIMIT 1) AS last_message,
+           (SELECT m.sender FROM support_messages m WHERE m.ticket_id = t.id
+             ORDER BY m.id DESC LIMIT 1) AS last_sender
+    FROM support_tickets t
+"""
+
+
+def get_support_tickets(username: str) -> list[dict]:
+    return fetchall(_TICKET_LIST_SQL + " WHERE t.username = ? ORDER BY t.updated_at DESC, t.id DESC",
+                    (username,))
+
+
+def admin_get_support_tickets() -> list[dict]:
+    return fetchall(_TICKET_LIST_SQL + " ORDER BY t.updated_at DESC, t.id DESC LIMIT 500")
+
+
+def get_support_ticket(ticket_id: int) -> dict | None:
+    return fetchone("SELECT * FROM support_tickets WHERE id = ?", (int(ticket_id),))
+
+
+def get_support_messages(ticket_id: int) -> list[dict]:
+    return fetchall(
+        "SELECT id, sender, author, body, attachment_path, created_at FROM support_messages "
+        "WHERE ticket_id = ? ORDER BY id", (int(ticket_id),))
+
+
+def get_support_message(message_id: int) -> dict | None:
+    return fetchone("SELECT * FROM support_messages WHERE id = ?", (int(message_id),))
+
+
+def mark_support_read(ticket_id: int, side: str):
+    col = "admin_unread" if side == "admin" else "user_unread"
+    execute(f"UPDATE support_tickets SET {col} = 0 WHERE id = ?", (int(ticket_id),))
+
+
+def set_support_status(ticket_id: int, status: str):
+    execute("UPDATE support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, int(ticket_id)))
+
+
+def get_support_unread(username: str) -> int:
+    row = fetchone("SELECT COALESCE(SUM(user_unread), 0) AS n FROM support_tickets WHERE username = ?",
+                   (username,))
+    return int(row["n"]) if row else 0
+
+
+def admin_support_counts() -> dict:
+    row = fetchone(
+        "SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS n_open, "
+        "COALESCE(SUM(admin_unread), 0) AS n_unread FROM support_tickets")
+    return {"open": int(row["n_open"]) if row else 0, "unread": int(row["n_unread"]) if row else 0}
+
+
+def count_recent_support_tickets(username: str, hours: int = 24) -> int:
+    since = "NOW() - INTERVAL '%d hours'" % int(hours) if _USE_POSTGRES \
+        else "datetime('now', '-%d hours')" % int(hours)
+    row = fetchone(f"SELECT COUNT(*) AS n FROM support_tickets WHERE username = ? AND created_at > {since}",
+                   (username,))
+    return int(row["n"]) if row else 0
+
+
+def get_user_support_snapshot(username: str) -> dict:
+    """What support needs to know about the account, read from our own
+    records at the moment the conversation starts."""
+    u = fetchone("SELECT username, display_name, bot_enabled, trade_account_type, risk_pct, "
+                 "daily_loss_pct, practice_balance, deriv_token, created_at FROM users WHERE username = ?",
+                 (username,)) or {}
+    sub = get_active_subscription(username)
+    risk = fetchone("SELECT circuit_broken FROM user_risk_state WHERE username = ?", (username,)) or {}
+    open_pos = fetchone("SELECT COUNT(*) AS n FROM trend_positions WHERE username = ? AND status = 'open'",
+                        (username,)) or {}
+    return {
+        "display_name":    u.get("display_name"),
+        "joined":          str(u.get("created_at")) if u.get("created_at") else None,
+        "plan":            sub["plan"] if sub else None,
+        "plan_expires":    str(sub.get("expires_at")) if sub and sub.get("expires_at") else None,
+        "deriv_connected": bool(u.get("deriv_token")),
+        "account_setting": u.get("trade_account_type"),
+        "bot_enabled":     bool(u.get("bot_enabled", True)) if u else None,
+        "risk_pct":        u.get("risk_pct"),
+        "daily_loss_pct":  u.get("daily_loss_pct"),
+        "practice_balance": u.get("practice_balance"),
+        "loss_limit_hit":  bool(risk.get("circuit_broken")),
+        "open_positions":  int(open_pos.get("n") or 0),
+    }
+
+
+def get_user_created_epoch(username: str) -> int | None:
+    from datetime import datetime, timezone
+    row = fetchone("SELECT created_at FROM users WHERE username = ?", (username,))
+    ts = row.get("created_at") if row else None
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        try:
+            ts = datetime.fromisoformat(ts.replace(" ", "T"))
+        except ValueError:
+            return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)          # stored as naive UTC
+    return int(ts.timestamp())
+
+
 def update_signal_executed(signal_id: int, executed: bool):
     execute("UPDATE signals SET executed = ? WHERE id = ?", (bool(executed), signal_id))
 
@@ -1582,7 +2005,9 @@ def get_admin_usernames() -> list[str]:
 
 # Tables whose rows belong to one user and are deleted with the account.
 _USER_TABLES = ("fcm_tokens", "user_risk_state", "password_resets",
-                "trend_positions", "trade_results", "signals")
+                "trend_positions", "trend_entry_skips", "trend_account_snapshots",
+                "subscription_cover_awards", "support_messages", "support_tickets",
+                "trade_results", "signals")
 
 def delete_user_account(username: str):
     """Delete a user and all their personal data in one transaction.

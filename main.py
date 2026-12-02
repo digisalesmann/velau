@@ -173,6 +173,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_db_keepalive())
     asyncio.create_task(_server_keepalive())
     asyncio.create_task(_memory_diagnostics())
+    from subscription_cover import cover_loop
+    asyncio.create_task(cover_loop())
     yield
     logger.info("🛑 FastAPI shutdown — stopping bot")
     trading_bot.is_running = False
@@ -186,6 +188,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(users_router)
+from support import router as support_router
+app.include_router(support_router)
 
 
 @app.middleware("http")
@@ -953,12 +957,40 @@ def _signal_bar(row) -> int | None:
     return t - t % TREND_BAR_SECONDS - TREND_BAR_SECONDS
 
 
-def _signals_for_user(rows: list[dict], positions_by_bar: dict, limit: int) -> list[dict]:
+def _skip_reason(bar: int, side: int, positions_by_bar: dict, skips: dict,
+                 joined_at: int | None) -> str | None:
+    """Why a BUY/SELL bar opened nothing on this account. The reason the bot
+    recorded at the time when there is one; for older bars, worked out from
+    the account's own positions. None when it can't be told."""
+    rec = skips.get(bar)
+    if rec and rec.get("reason"):
+        return rec["reason"]
+    bar_close = bar + TREND_BAR_SECONDS
+    if joined_at is not None and bar_close < joined_at:
+        return "before_join"
+    from core.trend_strategy import sleeve_side
+    same_side = [p for ps in positions_by_bar.values() for p in ps
+                 if sleeve_side(p.get("sleeve") or "") == side
+                 and int(p.get("entry_bar_epoch") or 0) < bar]
+    # Still holding a position from an earlier bar when this one closed.
+    if any(p.get("closed_at") is None or int(p["closed_at"]) >= bar_close for p in same_side
+           if int(p.get("opened_at") or 0) < bar_close):
+        return "in_trade"
+    # Stopped out during this bar (or just after, before the bot looked).
+    if any(p.get("closed_at") is not None and bar <= int(p["closed_at"]) < bar_close + 1800
+           for p in same_side):
+        return "stopped_this_bar"
+    return None
+
+
+def _signals_for_user(rows: list[dict], positions_by_bar: dict, limit: int,
+                      skips: dict | None = None, joined_at: int | None = None) -> list[dict]:
     """Trend-era signals, per user: one row per 4H bar (restarts used to save
     the same bar more than once), and a BUY/SELL marked executed with the
     number of trades it opened when THIS user's account opened positions
-    from that bar. Signals are shared by everyone, but whether one was
-    executed depends on the account. Older (confluence) signals unchanged."""
+    from that bar, or else why not (skip_reason). Signals are shared by
+    everyone, but whether one was executed depends on the account. Older
+    (confluence) signals unchanged."""
     out, seen = [], set()
     for r in rows:
         bar = _signal_bar(r)
@@ -969,6 +1001,9 @@ def _signals_for_user(rows: list[dict], positions_by_bar: dict, limit: int) -> l
             if r.get("type") in ("BUY", "SELL"):
                 opened = positions_by_bar.get(bar, [])
                 r = {**r, "executed": bool(opened), "trades_opened": len(opened)}
+                if not opened:
+                    r["skip_reason"] = _skip_reason(bar, 1 if r["type"] == "BUY" else -1,
+                                                    positions_by_bar, skips or {}, joined_at)
         out.append(r)
         if len(out) >= limit:
             break
@@ -1023,10 +1058,16 @@ def get_signals(user=Depends(_require_subscription)):
         status = get_session_status()
         rows = db.get_signals(limit=60, username=user.username)
         by_bar = db.get_trend_positions_by_bar(user.username)
+        try:
+            skips = db.get_trend_entry_skips(user.username)
+            joined_at = db.get_user_created_epoch(user.username)
+        except Exception as e:                      # reasons are extra detail, never fatal
+            logger.warning(f"Signals: skip reasons unavailable: {e}")
+            skips, joined_at = {}, None
         trader = getattr(trading_bot, "_trend", None)
         market = getattr(trader, "snapshot", None)
         spot = market.get("spot") if market else None
-        signals = _signals_for_user(rows, by_bar, 30)
+        signals = _signals_for_user(rows, by_bar, 30, skips, joined_at)
         for s in signals:
             if _signal_bar(s) is not None:
                 s["analysis"] = _signal_analysis(s, trader, by_bar, spot)
@@ -1376,6 +1417,7 @@ def get_subscription_status(user=Depends(get_current_user)):
             "plan":       sub["plan"],
             "expires_at": sub.get("expires_at"),
             "is_admin":   False,
+            "cover":      _latest_cover_award(user.username),
         }
     return {"active": False, "is_admin": False}
 
@@ -1453,7 +1495,29 @@ def subscription_plans():
     Public: the prices aren't secret, and the paywall can load them before the
     token is checked."""
     from payments import plans_payload
-    return plans_payload()
+    return {**plans_payload(), "cover": _cover_terms()}
+
+
+def _cover_terms() -> dict:
+    """What each plan's cover gives, for the paywall (subscription_cover.py)."""
+    import subscription_cover as sc
+    return {
+        "monthly": {"name": "Quiet Month Cover", "days": sc.QUIET_MONTH_DAYS},
+        "yearly":  {"name": "Red Year Cover", "days": sc.RED_YEAR_DAYS},
+        "min_balance": sc.MIN_BALANCE,
+    }
+
+
+def _latest_cover_award(username: str) -> dict | None:
+    """The user's most recent cover that added free time, for the app."""
+    try:
+        for a in db.get_cover_awards(username):
+            if int(a.get("days") or 0) > 0:
+                return {"kind": a["kind"], "days": int(a["days"]),
+                        "new_expires_at": a.get("new_expires_at"), "awarded_at": a.get("created_at")}
+    except Exception as e:
+        logger.warning(f"Cover award lookup failed for {username}: {e}")
+    return None
 
 
 @app.get("/subscription/methods")
@@ -1748,6 +1812,12 @@ def admin_users(user=Depends(_require_admin)):
 @app.get("/admin/subscriptions")
 def admin_subscriptions(user=Depends(_require_admin)):
     return {"subscriptions": db.admin_get_subscriptions()}
+
+
+@app.get("/admin/cover-awards")
+def admin_cover_awards(user=Depends(_require_admin)):
+    """Every cover decision (free time given or not, and why)."""
+    return {"awards": db.get_cover_awards()}
 
 
 @app.post("/admin/grant")

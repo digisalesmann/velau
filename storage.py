@@ -106,3 +106,17 @@ def get_payment_proof_bytes(path: str) -> tuple[bytes, str]:
     )
     resp.raise_for_status()
     return resp.content, resp.headers.get("Content-Type", "image/jpeg")
+
+
+# ── Support screenshots ──────────────────────────────────────────────────────
+# Kept in the same PRIVATE bucket as payment proofs, under "support/", since
+# they can show balances or account details too. Served only through the
+# authenticated /support/attachments/{message_id} route in support.py.
+
+def upload_support_attachment(name: str, image_bytes: bytes, content_type: str = "image/jpeg") -> str:
+    """Uploads a support screenshot and returns its storage PATH."""
+    return upload_payment_proof(f"support/{name}", image_bytes, content_type)
+
+
+def get_support_attachment_bytes(path: str) -> tuple[bytes, str]:
+    return get_payment_proof_bytes(path)

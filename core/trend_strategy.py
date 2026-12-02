@@ -286,6 +286,80 @@ async def _fetch(service: DerivTradingService, gran: int, batches: int) -> pd.Da
     return df.drop_duplicates("epoch").sort_values("epoch").reset_index(drop=True)
 
 
+# ── Why a signal opened nothing for an account (display only) ─────────────────
+# Most important first: if any sleeve was blocked by the balance, that's what
+# the user needs to know, even when other sleeves were already open.
+_SKIP_PRIORITY = ("low_balance", "stop_too_wide", "error", "stopped_this_bar", "in_trade")
+
+
+def _entry_block(u: dict) -> str | None:
+    """Why this account may not open new trades at all, or None if it may."""
+    if not u.get("has_access", True):
+        return "no_subscription"
+    if not u.get("bot_enabled", True):
+        return "paused"
+    if u.get("circuit_broken", False):
+        return "loss_limit"
+    return None
+
+
+def _main_reason(skipped: list[str]) -> str:
+    for r in _SKIP_PRIORITY:
+        if r in skipped:
+            return r
+    return skipped[0]
+
+
+def _note_skip(username: str, bar_epoch: int, reason: str | None, detail: str | None, now: int):
+    """Records why a BUY/SELL bar opened nothing for this account. Never
+    raises: it runs on the trading path and must not affect it."""
+    if not reason:
+        return
+    try:
+        db.record_trend_entry_skip(username, bar_epoch, reason, detail, now)
+    except Exception as e:
+        logger.warning(f"Trend: could not record skip reason for {username}: {e}")
+
+
+def closed_by(poc: dict) -> str:
+    """Who closed a contract the bot didn't sell: "deriv_stop" (Deriv's
+    stop_loss / stop_out) or "deriv_manual" (the user sold it on Deriv).
+
+    From real proposal_open_contract data (2026-12-02, account DOT90277621):
+    a Deriv stop-loss close has no "sold" status, an audit_details
+    "contract_end" entry, and exit_spot equal to the stop-loss level
+    (contracts 20343926319, 20343923259); a sell has status "sold" and no
+    contract_end. When unsure, it's "deriv_stop", so a user is never
+    wrongly marked as having closed a trade."""
+    if poc.get("status") != "sold":
+        return "deriv_stop"
+    if (poc.get("audit_details") or {}).get("contract_end"):
+        return "deriv_stop"
+    lo = poc.get("limit_order") or {}
+    try:
+        exit_spot = float(poc.get("exit_spot"))
+        for k in ("stop_loss", "stop_out", "take_profit"):
+            lvl = (lo.get(k) or {}).get("value")
+            if lvl is not None and abs(exit_spot - float(lvl)) <= 0.05:
+                return "deriv_stop"
+    except (TypeError, ValueError):
+        pass
+    return "deriv_manual"
+
+
+def _note_account(username: str, bar_epoch: int, info: dict, risk_pct: float, now: int):
+    """Records the account the bot is trading for this signal (real or demo,
+    Deriv balance, risk %), for the yearly plan's Red Year Cover
+    (subscription_cover.py). Never raises, like _note_skip."""
+    try:
+        from practice import is_virtual
+        db.record_trend_account_snapshot(
+            username, bar_epoch, is_virtual(info.get("account_id"), info.get("account_type")),
+            float(info.get("balance", 0.0)), float(risk_pct), now)
+    except Exception as e:
+        logger.warning(f"Trend: could not record account snapshot for {username}: {e}")
+
+
 class TrendTrader:
     def __init__(self, strategy):
         # The XAUMasterStrategy instance: reused for signal saving and the
@@ -384,6 +458,8 @@ class TrendTrader:
                 await self._run_user(u, h4, spot, bar_ep, a_now, signals, new_bar, now)
             except Exception as e:
                 logger.error(f"❌ Trend [{u['username']}] cycle error: {e}")
+                if new_bar and any(signals.values()) and _entry_block(u) is None:
+                    _note_skip(u["username"], bar_ep, "error", str(e)[:200], now)
 
         # Record that this bar's BUY/SELL signal produced trades. (/signals also
         # works this out per user from trend_positions; this is the global flag.)
@@ -399,6 +475,8 @@ class TrendTrader:
         eligible = (u.get("bot_enabled", True) and not u.get("circuit_broken", False)
                     and u.get("has_access", True))
         want_entries = new_bar and eligible and any(signals.values())
+        if new_bar and any(signals.values()) and not eligible:
+            _note_skip(username, bar_ep, _entry_block(u), None, now)
         if not positions and not want_entries:
             return
 
@@ -432,6 +510,7 @@ class TrendTrader:
                 if not closed:
                     open_sleeves.add(p["sleeve"])
             if want_entries:
+                _note_account(username, bar_ep, info, risk_pct, now)
                 await self._enter(svc, username, balance, h4, bar_ep, a_now, signals, open_sleeves, now,
                                   risk_pct)
         finally:
@@ -443,7 +522,10 @@ class TrendTrader:
         cid, username = p["contract_id"], p["username"]
         poc = await svc.get_contract(cid)
         sold = poc.get("is_sold") in (1, True, "1") or poc.get("status") in ("won", "lost", "sold")
-        reason = "deriv_stop"  # closed server-side: Deriv's stop_loss backstop or stop-out
+        # Closed without the bot selling: Deriv's stop (stop_loss backstop or
+        # stop-out), or the user sold it on Deriv themselves. Only a label,
+        # used by Red Year Cover; settlement is the same either way.
+        reason = closed_by(poc)
         if not sold:
             side = sleeve_side(p["sleeve"])
             stored = float(p["trail_stop"]) if p.get("trail_stop") is not None else None
@@ -478,11 +560,18 @@ class TrendTrader:
         total_risk = trend_risk_amount(balance, risk_pct)
         sleeve_risk = round(total_risk / SLEEVES_PER_SIDE, 2)
         entry = float(h4["close"].iloc[-1])
+        # Why each signalled sleeve opened nothing, for the app (see _note_skip).
+        skipped: list[str] = []
+        placed = 0
         for s in SLEEVES:
-            if not signals[s["id"]] or s["id"] in open_sleeves:
+            if not signals[s["id"]]:
+                continue
+            if s["id"] in open_sleeves:
+                skipped.append("in_trade")
                 continue
             last_exit = db.get_last_trend_exit(username, s["id"])
             if last_exit is not None and last_exit >= bar_ep:
+                skipped.append("stopped_this_bar")
                 continue  # exited during this bar; the backtest re-enters from the next bar
             dist = float(stop_distance(np.array([a_now]), np.array([entry]), s["stop_mult"])[0])
             try:
@@ -490,9 +579,11 @@ class TrendTrader:
                 plan = plan_multiplier_trade(sleeve_risk, dist, entry, stop_atr_mult=1.0, rr=None)
             except ValueError as e:
                 logger.warning(f"⛔ [{username}] {s['id']} skipped: {e}")
+                skipped.append("stop_too_wide" if "too wide" in str(e) else "low_balance")
                 continue
             if plan["stake"] > balance:
                 logger.warning(f"⛔ [{username}] {s['id']} skipped: stake ${plan['stake']:.2f} > balance ${balance:.2f}")
+                skipped.append("low_balance")
                 continue
             side = s["side"]
             result = await svc.place_order("MULTUP" if side > 0 else "MULTDOWN", plan["stake"],
@@ -509,9 +600,11 @@ class TrendTrader:
                 # rather than leave an unmanaged position running for weeks.
                 logger.error(f"🚨 [{username}] could not record {cid} ({e}), selling it")
                 await svc.sell_contract(cid)
+                skipped.append("error")
                 continue
             open_sleeves.add(s["id"])
             self._placed_this_cycle += 1
+            placed += 1
             logger.info(f"✅ [{username}] {s['id']} {'BUY' if side > 0 else 'SELL'} x{plan['multiplier']} stake=${plan['stake']:.2f} "
                         f"risk=${plan['stop_loss']:.2f} stop={initial_stop:.2f} | contract={cid}")
             try:
@@ -524,3 +617,6 @@ class TrendTrader:
                 )
             except Exception as e:
                 logger.warning(f"Trade-placed notification failed for {username}: {e}")
+        if not placed and skipped:
+            _note_skip(username, bar_ep, "no_balance" if balance <= 0 else _main_reason(skipped),
+                       f"balance={balance:.2f}", now)

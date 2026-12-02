@@ -7,9 +7,25 @@ import types
 import numpy as np
 import pandas as pd
 
+import pytest
+
 import core.trend_strategy as ts
 
 H4, D1 = ts.GRAN_4H, ts.GRAN_1D
+
+
+@pytest.fixture(autouse=True)
+def _restore_patched_modules():
+    """FakeDB.install() and _setup() replace functions on the real database
+    module and on trend_strategy. Put them back after each test, so later
+    test files (test_close_trade, test_subscription_cover) get the real ones."""
+    saved_db = dict(vars(ts.db))
+    saved_ts = {k: getattr(ts, k) for k in ("DerivTradingService", "time")}
+    yield
+    for k, v in saved_db.items():
+        setattr(ts.db, k, v)
+    for k, v in saved_ts.items():
+        setattr(ts, k, v)
 T0 = 1_780_000_000 - 1_780_000_000 % D1   # a UTC midnight
 
 
@@ -82,6 +98,7 @@ class FakeDB:
         self.opening = {}
         self.latest_signal = None
         self.executed = {}
+        self.skips = {}
 
     def install(self):
         ts.db.get_open_trend_positions = lambda u=None: [r for r in self.rows.values()
@@ -95,6 +112,11 @@ class FakeDB:
         ts.db.maybe_set_opening_balance = lambda u, b: self.opening.setdefault(u, b)
         ts.db.get_latest_trend_signal = lambda: self.latest_signal
         ts.db.update_signal_executed = lambda sid, ex: self.executed.__setitem__(sid, ex)
+        ts.db.record_trend_entry_skip = lambda u, bar, reason, detail, at: \
+            self.skips.__setitem__((u, bar), reason)
+        self.snapshots = {}
+        ts.db.record_trend_account_snapshot = lambda u, bar, virt, bal, risk, at: \
+            self.snapshots.__setitem__((u, bar), (virt, bal, risk))
 
     def insert(self, cid, u, sleeve, bar, entry, sm, init, risk, stake, mult, opened):
         self.rows[cid] = dict(contract_id=cid, username=u, sleeve=sleeve, entry_bar_epoch=bar,
@@ -180,7 +202,8 @@ def test_deriv_side_close_is_recorded_without_selling():
     trader, strat, db = _setup(_h4_frame())
     asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
     cid = next(iter(db.rows))
-    FakeDeriv.pocs[cid] = {"status": "sold", "is_sold": 1, "profit": "-6.25"}
+    FakeDeriv.pocs[cid] = {"status": None, "is_sold": 1, "profit": "-6.25",
+                           "audit_details": {"contract_end": [{"name": "Exit Spot"}]}}
     asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
     assert cid not in FakeDeriv.sold
     assert db.rows[cid]["exit_reason"] == "deriv_stop" and (cid, -6.25, "alice") in strat.settled
@@ -357,3 +380,149 @@ def test_real_labelled_account_ignores_practice_balance(monkeypatch):
     u = {**USER, "practice_balance": 10_000.0, "practice_anchor": 10_000.0}
     asyncio.run(trader.run_cycle(FakeDeriv(), [u]))
     assert {o["stop_loss"] for o in FakeDeriv.orders} == {round(812 * 0.01 / 4, 2)}
+
+
+# ── Skip reasons (display only) ───────────────────────────────────────────────
+
+def _bar(h4):
+    return int(h4["epoch"].iloc[-2])               # last closed bar
+
+
+def test_no_skip_recorded_when_trades_open():
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert db.skips == {}
+
+
+def test_skip_reason_already_in_trade():
+    h4 = _h4_frame()
+    trader, strat, db = _setup(h4)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    # The next bar breaks out again while every sleeve is still open.
+    nxt = _h4_frame(n=201)
+    FakeDeriv.h4 = nxt
+    ts.time = types.SimpleNamespace(time=lambda: int(nxt["epoch"].iloc[-1]) + 600)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert len(FakeDeriv.orders) == ts.SLEEVES_PER_SIDE
+    assert db.skips == {("alice", _bar(nxt)): "in_trade"}
+
+
+def test_skip_reason_stopped_this_bar():
+    h4 = _h4_frame()
+    trader, strat, db = _setup(h4)
+    for i, s in enumerate(x for x in ts.SLEEVES if x["side"] > 0):
+        db.insert(f"old{i}", "alice", s["id"], _bar(h4) - 10 * H4, 3900, s["stop_mult"], 3800,
+                  2.5, 3, 100, 0)
+        db.close(f"old{i}", "alice", _bar(h4) + 60, -2.5, "trailing_stop")
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert FakeDeriv.orders == []
+    assert db.skips == {("alice", _bar(h4)): "stopped_this_bar"}
+
+
+def test_skip_reason_no_balance(monkeypatch):
+    trader, strat, db = _setup(_h4_frame())
+    async def broke(self):
+        return {"balance": 0.0}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", broke)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert FakeDeriv.orders == []
+    assert list(db.skips.values()) == ["no_balance"]
+
+
+def test_skip_reason_low_balance(monkeypatch):
+    trader, strat, db = _setup(_h4_frame())
+    async def small(self):
+        return {"balance": 40.0}
+    monkeypatch.setattr(FakeDeriv, "get_account_info", small)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert FakeDeriv.orders == []
+    assert list(db.skips.values()) == ["low_balance"]
+
+
+def test_skip_reason_for_paused_and_unsubscribed_accounts():
+    trader, strat, db = _setup(_h4_frame())
+    users = [{**USER, "username": "p", "bot_enabled": False},
+             {**USER, "username": "n", "has_access": False},
+             {**USER, "username": "c", "circuit_broken": True}]
+    asyncio.run(trader.run_cycle(FakeDeriv(), users))
+    assert FakeDeriv.orders == []
+    assert {u: r for (u, _), r in db.skips.items()} == {
+        "p": "paused", "n": "no_subscription", "c": "loss_limit"}
+
+
+def test_skip_reason_connection_error(monkeypatch):
+    trader, strat, db = _setup(_h4_frame())
+    async def fail(self):
+        raise RuntimeError("token rejected")
+    monkeypatch.setattr(FakeDeriv, "authenticate", fail)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert list(db.skips.values()) == ["error"]
+
+
+def test_recording_failure_never_affects_trading():
+    h4 = _h4_frame()
+    trader, strat, db = _setup(h4)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    def boom(*a):
+        raise RuntimeError("db down")
+    ts.db.record_trend_entry_skip = boom
+    nxt = _h4_frame(n=201)
+    FakeDeriv.h4 = nxt
+    ts.time = types.SimpleNamespace(time=lambda: int(nxt["epoch"].iloc[-1]) + 600)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))   # must not raise
+    assert len(FakeDeriv.orders) == ts.SLEEVES_PER_SIDE
+
+
+def test_account_snapshot_recorded_for_signal_bars():
+    h4 = _h4_frame()
+    trader, strat, db = _setup(h4)
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    # FakeDeriv reports no account type or id: treated as not virtual.
+    assert db.snapshots == {("alice", _bar(h4)): (False, 1000.0, 1.0)}
+
+
+def test_snapshot_failure_never_affects_trading():
+    trader, strat, db = _setup(_h4_frame())
+    def boom(*a):
+        raise RuntimeError("db down")
+    ts.db.record_trend_account_snapshot = boom
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert len(FakeDeriv.orders) == ts.SLEEVES_PER_SIDE
+
+
+
+# ── Who closed it (real proposal_open_contract shapes, 2026-12-02) ───────────
+
+_SL = {"stop_loss": {"order_amount": -21.02, "value": "3897.36"},
+       "stop_out": {"order_amount": -27.09, "value": "3905.75"}}
+
+
+def test_closed_by_deriv_stop_loss():
+    # 20343926319: Deriv's stop loss.
+    poc = {"status": None, "is_sold": 1, "profit": "-21.03", "exit_spot": "3897.36", "limit_order": _SL,
+           "audit_details": {"contract_start": [], "contract_end": [{"name": "Exit Spot"}]}}
+    assert ts.closed_by(poc) == "deriv_stop"
+
+
+def test_closed_by_user_on_deriv():
+    # Same shape as 21778877859 (a sell), but not sold by the bot.
+    poc = {"status": "sold", "is_sold": 1, "profit": "-19.00", "exit_spot": "3520.18",
+           "limit_order": {"stop_loss": {"order_amount": -22.54, "value": "3524.50"}},
+           "audit_details": {"contract_start": []}}
+    assert ts.closed_by(poc) == "deriv_manual"
+
+
+def test_closed_by_sold_exactly_at_the_stop_counts_as_deriv():
+    poc = {"status": "sold", "exit_spot": "3897.36", "limit_order": _SL, "audit_details": {}}
+    assert ts.closed_by(poc) == "deriv_stop"
+
+
+def test_user_close_on_deriv_is_recorded_and_settled():
+    trader, strat, db = _setup(_h4_frame())
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    cid = next(iter(db.rows))
+    FakeDeriv.pocs[cid] = {"status": "sold", "is_sold": 1, "profit": "4.10", "exit_spot": "4100",
+                           "audit_details": {"contract_start": []}}
+    asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
+    assert cid not in FakeDeriv.sold
+    assert db.rows[cid]["exit_reason"] == "deriv_manual" and (cid, 4.10, "alice") in strat.settled
