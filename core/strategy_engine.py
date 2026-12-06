@@ -292,8 +292,10 @@ class XAUMasterStrategy:
 
     def save_trade_result(self, contract_id, won, pnl, username: str = None):
         try:
+            # Every contract the bot places is on EXECUTION_SYMBOL (gold).
+            # Without it the row fell back to the old 1HZ100V default.
             db.insert_trade_result(str(contract_id), bool(won), float(pnl),
-                                   username=username or None)
+                                   symbol=EXECUTION_SYMBOL, username=username or None)
         except Exception as e:
             logger.error(f"Trade result DB error: {e}")
 

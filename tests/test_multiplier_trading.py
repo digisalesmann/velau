@@ -67,8 +67,13 @@ def _run_monitor(pocs, close_by):
     async def no_sleep(_):
         pass
 
+    # These patch shared modules: put the real ones back afterwards so later
+    # tests (e.g. test_trade_symbol) don't run against the fakes.
+    saved = (se.DerivTradingService, se.asyncio.sleep, se.db.insert_trade_result,
+             se.db.record_trade_settlement, se.notif.notify_user)
     se.asyncio.sleep = no_sleep
-    se.db.insert_trade_result = lambda cid, won, pnl, username=None: recorded.append((won, pnl))
+    se.db.insert_trade_result = (lambda cid, won, pnl, symbol=None, username=None:
+                                 recorded.append((won, pnl)))
     se.db.record_trade_settlement = lambda *a: {
         "daily_pnl": 0.0, "consecutive_losses": 0, "newly_tripped": False}
     se.notif.notify_user = lambda *a, **kw: None
@@ -76,7 +81,11 @@ def _run_monitor(pocs, close_by):
     bot = se.XAUMasterStrategy()
     bot._open_contracts["123"] = "alice"
     assert bot._trade_in_progress
-    asyncio.run(bot._monitor_contract("tok", "demo", "123", 25.0, "alice", close_by=close_by))
+    try:
+        asyncio.run(bot._monitor_contract("tok", "demo", "123", 25.0, "alice", close_by=close_by))
+    finally:
+        (se.DerivTradingService, se.asyncio.sleep, se.db.insert_trade_result,
+         se.db.record_trade_settlement, se.notif.notify_user) = saved
     assert not bot._trade_in_progress, "lock must release once the position settles"
     return recorded
 

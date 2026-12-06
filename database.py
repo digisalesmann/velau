@@ -521,6 +521,7 @@ def init_db():
             cur.execute("ALTER TABLE plans ENABLE ROW LEVEL SECURITY")
             cur.execute("ALTER TABLE promotions ENABLE ROW LEVEL SECURITY")
             _seed_pricing(cur, "%s")
+            _relabel_gold_trade_results(cur, "%s")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
                     cur.execute("SAVEPOINT add_col")
@@ -856,6 +857,7 @@ def init_db():
                 )
             """)
             _seed_pricing(cur, "?")
+            _relabel_gold_trade_results(cur, "?")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
 
@@ -872,6 +874,19 @@ SEED_PLANS = (
     ("lifetime", "Lifetime", 7800.00, None, "one-time", None,         30),
 )
 SEED_PROMO = ("Year-End Sale", 60, "2026-11-01 00:00:00", "2026-12-31 23:00:00")   # UTC; ends midnight Lagos
+
+
+# Trade results were saved without their instrument and fell back to the
+# column default 1HZ100V (Volatility 100), left over from the first demo bot.
+# Every contract since the switch to gold (commit 75cc6b9, 13 Apr 2026
+# 18:52 UTC) is frxXAUUSD; results before it really were 1HZ100V and keep
+# their label. Idempotent: matches nothing once applied.
+GOLD_SINCE = "2026-04-13 20:00:00"
+
+
+def _relabel_gold_trade_results(cur, p):
+    cur.execute(f"UPDATE trade_results SET symbol = 'frxXAUUSD' "
+                f"WHERE symbol = '1HZ100V' AND timestamp >= {p}", (GOLD_SINCE,))
 
 
 def _seed_pricing(cur, p):
@@ -1783,7 +1798,7 @@ def get_latest_bias(username: str = None) -> str:
 # ── Trade results ──────────────────────────────────────────────────────────────
 
 def insert_trade_result(contract_id, won, pnl,
-                        symbol="1HZ100V", username=None):
+                        symbol="frxXAUUSD", username=None):
     if _USE_POSTGRES:
         execute(
             """
