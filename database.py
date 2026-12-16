@@ -521,6 +521,55 @@ def init_db():
             cur.execute("ALTER TABLE plans ENABLE ROW LEVEL SECURITY")
             cur.execute("ALTER TABLE promotions ENABLE ROW LEVEL SECURITY")
             _seed_pricing(cur, "%s")
+            # Touch lab (core/touch_lab.py): research only, no user money.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_signals (
+                    bar_epoch     BIGINT PRIMARY KEY,
+                    side          INTEGER NOT NULL,
+                    signal_price  DOUBLE PRECISION NOT NULL,
+                    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    quoted_at     TIMESTAMP DEFAULT NULL,
+                    traded_at     TIMESTAMP DEFAULT NULL,
+                    gave_up_at    TIMESTAMP DEFAULT NULL,
+                    note          TEXT DEFAULT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_quotes (
+                    id          SERIAL PRIMARY KEY,
+                    bar_epoch   BIGINT DEFAULT NULL,
+                    side        INTEGER NOT NULL,
+                    ref_price   DOUBLE PRECISION,
+                    spot        DOUBLE PRECISION,
+                    days        INTEGER NOT NULL,
+                    pct         DOUBLE PRECISION NOT NULL,
+                    ask         DOUBLE PRECISION,
+                    payout      DOUBLE PRECISION,
+                    error       TEXT DEFAULT NULL,
+                    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_trades (
+                    id            SERIAL PRIMARY KEY,
+                    bar_epoch     BIGINT NOT NULL,
+                    days          INTEGER NOT NULL,
+                    pct           DOUBLE PRECISION NOT NULL,
+                    contract_id   TEXT NOT NULL,
+                    barrier       DOUBLE PRECISION,
+                    entry_spot    DOUBLE PRECISION,
+                    stake         DOUBLE PRECISION NOT NULL,
+                    payout        DOUBLE PRECISION,
+                    expiry_epoch  BIGINT,
+                    status        TEXT NOT NULL DEFAULT 'open',
+                    profit        DOUBLE PRECISION DEFAULT NULL,
+                    settled_at    TIMESTAMP DEFAULT NULL,
+                    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (bar_epoch, days, pct)
+                )
+            """)
+            for t in ("touch_lab_signals", "touch_lab_quotes", "touch_lab_trades"):
+                cur.execute(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
             _relabel_gold_trade_results(cur, "%s")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 try:
@@ -857,6 +906,53 @@ def init_db():
                 )
             """)
             _seed_pricing(cur, "?")
+            # Touch lab (core/touch_lab.py): research only, no user money.
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_signals (
+                    bar_epoch     BIGINT PRIMARY KEY,
+                    side          INTEGER NOT NULL,
+                    signal_price  REAL NOT NULL,
+                    created_at    DATETIME DEFAULT CURRENT_DATETIME,
+                    quoted_at     DATETIME DEFAULT NULL,
+                    traded_at     DATETIME DEFAULT NULL,
+                    gave_up_at    DATETIME DEFAULT NULL,
+                    note          TEXT DEFAULT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_quotes (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bar_epoch   BIGINT DEFAULT NULL,
+                    side        INTEGER NOT NULL,
+                    ref_price   REAL,
+                    spot        REAL,
+                    days        INTEGER NOT NULL,
+                    pct         REAL NOT NULL,
+                    ask         REAL,
+                    payout      REAL,
+                    error       TEXT DEFAULT NULL,
+                    created_at  DATETIME DEFAULT CURRENT_DATETIME
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS touch_lab_trades (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    bar_epoch     BIGINT NOT NULL,
+                    days          INTEGER NOT NULL,
+                    pct           REAL NOT NULL,
+                    contract_id   TEXT NOT NULL,
+                    barrier       REAL,
+                    entry_spot    REAL,
+                    stake         REAL NOT NULL,
+                    payout        REAL,
+                    expiry_epoch  BIGINT,
+                    status        TEXT NOT NULL DEFAULT 'open',
+                    profit        REAL DEFAULT NULL,
+                    settled_at    DATETIME DEFAULT NULL,
+                    created_at    DATETIME DEFAULT CURRENT_DATETIME,
+                    UNIQUE (bar_epoch, days, pct)
+                )
+            """)
             _relabel_gold_trade_results(cur, "?")
             for col, defn in PAYMENT_METHOD_EXTRA_COLUMNS:
                 _add_col(cur, "payment_methods", col, defn)
@@ -2280,6 +2376,81 @@ def update_promotion(promo_id: int, fields: dict):
         return
     execute(f"UPDATE promotions SET {', '.join(f'{k} = ?' for k, _ in sets)} WHERE id = ?",
             (*[v for _, v in sets], promo_id))
+
+
+
+# ── Touch lab (core/touch_lab.py) ─────────────────────────────────────────────
+
+def touch_lab_add_signal(bar_epoch: int, side: int, price: float) -> bool:
+    """Record a signal once. True if it was new."""
+    if fetchone("SELECT 1 FROM touch_lab_signals WHERE bar_epoch = ?", (bar_epoch,)):
+        return False
+    execute("INSERT INTO touch_lab_signals (bar_epoch, side, signal_price) VALUES (?, ?, ?)",
+            (bar_epoch, side, price))
+    return True
+
+
+def touch_lab_get_signal(bar_epoch: int) -> dict | None:
+    return fetchone("SELECT * FROM touch_lab_signals WHERE bar_epoch = ?", (bar_epoch,))
+
+
+def touch_lab_mark(bar_epoch: int, column: str):
+    if column not in ("quoted_at", "traded_at", "gave_up_at"):
+        raise ValueError(column)
+    execute(f"UPDATE touch_lab_signals SET {column} = CURRENT_TIMESTAMP WHERE bar_epoch = ?", (bar_epoch,))
+
+
+def touch_lab_note(bar_epoch: int, note: str):
+    execute("UPDATE touch_lab_signals SET note = ? WHERE bar_epoch = ?", (note, bar_epoch))
+
+
+def touch_lab_unfinished_signals() -> list[dict]:
+    """Signals still waiting for quotes, or for demo buys when demo is on."""
+    import os
+    demo = bool((os.getenv("TOUCH_LAB_DEMO_TOKEN") or "").strip())
+    cond = "(quoted_at IS NULL OR traded_at IS NULL)" if demo else "quoted_at IS NULL"
+    return fetchall(f"SELECT * FROM touch_lab_signals WHERE gave_up_at IS NULL AND {cond} ORDER BY bar_epoch")
+
+
+def touch_lab_save_quotes(bar_epoch, side, ref_price, spot, rows):
+    with get_conn() as (conn, cur):
+        p = _ph()
+        for days, pct, ask, payout, error in rows:
+            cur.execute(f"INSERT INTO touch_lab_quotes (bar_epoch, side, ref_price, spot, days, pct, ask, payout, error) "
+                        f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                        (bar_epoch, side, ref_price, spot, days, pct, ask, payout, error))
+
+
+def touch_lab_has_trade(bar_epoch: int, days: int, pct: float) -> bool:
+    return fetchone("SELECT 1 FROM touch_lab_trades WHERE bar_epoch = ? AND days = ? AND ABS(pct - ?) < 0.0001",
+                    (bar_epoch, days, pct)) is not None
+
+
+def touch_lab_save_trade(bar_epoch, days, pct, contract_id, barrier, entry_spot, stake, payout, expiry_epoch):
+    execute("INSERT INTO touch_lab_trades (bar_epoch, days, pct, contract_id, barrier, entry_spot, stake, payout, "
+            "expiry_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (bar_epoch, days, pct, contract_id, barrier, entry_spot, stake, payout, expiry_epoch))
+
+
+def touch_lab_open_trades() -> list[dict]:
+    return fetchall("SELECT * FROM touch_lab_trades WHERE status = 'open' ORDER BY id")
+
+
+def touch_lab_settle(trade_id: int, status: str, profit: float):
+    execute("UPDATE touch_lab_trades SET status = ?, profit = ?, settled_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, profit, trade_id))
+
+
+def touch_lab_trades() -> list[dict]:
+    return fetchall("SELECT * FROM touch_lab_trades ORDER BY id DESC")
+
+
+def touch_lab_signals() -> list[dict]:
+    return fetchall("SELECT * FROM touch_lab_signals ORDER BY bar_epoch DESC LIMIT 100")
+
+
+def touch_lab_recent_quotes(limit: int = 60) -> list[dict]:
+    return fetchall("SELECT * FROM touch_lab_quotes ORDER BY id DESC LIMIT ?", (limit,))
 
 
 # ── Referral partners ─────────────────────────────────────────────────────────

@@ -1841,6 +1841,14 @@ def admin_cover_awards(user=Depends(_require_admin)):
     return {"awards": db.get_cover_awards()}
 
 
+@app.get("/admin/touch-lab")
+def admin_touch_lab(user=Depends(_require_admin)):
+    """Research only: One Touch quotes logged at signals and demo forward-test
+    results (core/touch_lab.py)."""
+    from core import touch_lab
+    return touch_lab.report()
+
+
 @app.post("/admin/grant")
 def admin_grant(req: AdminGrantRequest, user=Depends(_require_admin)):
     from payments import is_orderable

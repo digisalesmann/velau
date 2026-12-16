@@ -451,6 +451,15 @@ class TrendTrader:
                                                    {1: "bullish", -1: "bearish", 0: "neutral"}[trend],
                                                    why, None, features)
             self._signal_bar, self._signal_id = bar_ep, sig_id
+            if fired:
+                # Research only (core/touch_lab.py): logs Deriv One Touch quotes
+                # and, if configured, buys them on a demo account. Runs in the
+                # background and never raises into this cycle.
+                try:
+                    from core import touch_lab
+                    touch_lab.on_signal(bar_ep, trend, float(bar["close"]))
+                except Exception as e:
+                    logger.warning(f"Touch lab hook failed: {e}")
 
         self._placed_this_cycle = 0
         for u in all_users:
@@ -467,6 +476,11 @@ class TrendTrader:
             db.update_signal_executed(self._signal_id, True)
 
         self._last_bar_evaluated = bar_ep
+        try:
+            from core import touch_lab
+            touch_lab.tick()
+        except Exception as e:
+            logger.warning(f"Touch lab tick failed: {e}")
 
     async def _run_user(self, u, h4, spot, bar_ep, a_now, signals, new_bar, now):
         username = u["username"]
