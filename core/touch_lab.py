@@ -116,40 +116,64 @@ async def _process_signal(bar_epoch: int):
         db.touch_lab_note(bar_epoch, str(e)[:200])
 
 
-async def _public_proposals(requests: list[dict]) -> list[dict]:
-    """Send proposals one at a time on the public endpoint. Too many errors in
-    a row make Deriv close the socket, so stop at the first market-closed
-    style error."""
+def _holiday_error(r: dict) -> bool:
+    return "trading day" in ((r.get("error") or {}).get("message") or "").lower()
+
+
+async def _public_proposals(requests: list) -> list[dict]:
+    """Send proposals one at a time on the public endpoint. Each item is a
+    request, or a list of alternatives tried in order while Deriv says the
+    expiry isn't a trading day (holidays). Too many errors in a row make
+    Deriv close the socket, so stop if the very first item fails for any
+    other reason (market closed, bad request)."""
     import websockets
     out = []
     async with websockets.connect(PUBLIC_WS, max_size=2 ** 22, open_timeout=20) as ws:
-        for req in requests:
-            await ws.send(json.dumps(req))
-            while True:
-                r = json.loads(await asyncio.wait_for(ws.recv(), 20))
-                if r.get("msg_type") == "proposal" or "error" in r:
+        for item in requests:
+            for req in (item if isinstance(item, list) else [item]):
+                await ws.send(json.dumps(req))
+                while True:
+                    r = json.loads(await asyncio.wait_for(ws.recv(), 20))
+                    if r.get("msg_type") == "proposal" or "error" in r:
+                        break
+                await asyncio.sleep(0.4)
+                if not _holiday_error(r):
                     break
             out.append(r)
             if "error" in r and len(out) == 1:
-                break                      # market closed / bad request: don't hammer it
-            await asyncio.sleep(0.4)
+                break
     return out
+
+
+async def _public_spot() -> float | None:
+    """Latest gold price from the public tick feed (no contract, so holidays
+    and expiries don't matter)."""
+    import websockets
+    async with websockets.connect(PUBLIC_WS, max_size=2 ** 20, open_timeout=20) as ws:
+        await ws.send(json.dumps({"ticks_history": SYMBOL, "count": 1, "end": "latest", "style": "ticks"}))
+        while True:
+            r = json.loads(await asyncio.wait_for(ws.recv(), 20))
+            if r.get("msg_type") == "history" or "error" in r:
+                break
+    prices = (r.get("history") or {}).get("prices") or []
+    return float(prices[-1]) if prices else None
 
 
 async def _log_quotes(bar_epoch: int | None, side: int, price: float | None) -> float | None:
     """Store the ONETOUCH price grid. Returns the spot Deriv quoted from, or
     None if nothing could be quoted (e.g. weekend)."""
+    label = f"signal {bar_epoch}" if bar_epoch else "daily"
     try:
         base = {"proposal": 1, "amount": STAKE, "basis": "stake", "currency": "USD",
                 "underlying_symbol": SYMBOL, "contract_type": "ONETOUCH", "duration_unit": "d"}
         # The barrier is set from the signal price; Deriv quotes from live spot.
-        ref = price
-        if ref is None:
-            first = await _public_proposals([{**base, "contract_type": "CALL", "duration": 7}])
-            if not first or "error" in first[0]:
-                return None
-            ref = float(first[0]["proposal"]["spot"])
-        reqs = [{**base, "duration": d, "barrier": f"{barrier_for(ref, side, p):.2f}"} for d, p in QUOTE_GRID]
+        ref = price if price is not None else await _public_spot()
+        if not ref:
+            logger.warning(f"Touch lab: no gold price for {label} quotes")
+            return None
+        # A holiday expiry (e.g. 25 Dec, 1 Jan) is pushed to the next trading day (up to 3 days: a holiday Friday rolls to Monday).
+        reqs = [[{**base, "duration": d + extra, "barrier": f"{barrier_for(ref, side, p):.2f}"} for extra in (0, 1, 2, 3)]
+                for d, p in QUOTE_GRID]
         res = await _public_proposals(reqs)
         spot, rows = None, []
         for (d, p), r in zip(QUOTE_GRID, res):
@@ -161,10 +185,14 @@ async def _log_quotes(bar_epoch: int | None, side: int, price: float | None) -> 
             rows.append((d, p, float(q["ask_price"]), float(q["payout"]), None))
         db.touch_lab_save_quotes(bar_epoch, side, ref, spot, rows)
         ok = sum(1 for r in rows if r[2])
-        logger.info(f"🧪 Touch lab: logged {ok}/{len(QUOTE_GRID)} quotes ({'signal ' + str(bar_epoch) if bar_epoch else 'daily'})")
+        if ok:
+            logger.info(f"🧪 Touch lab: logged {ok}/{len(QUOTE_GRID)} quotes ({label})")
+        else:
+            first = next((r[4] for r in rows if r[4]), "no response")
+            logger.warning(f"Touch lab: no quotes for {label}: {first}")
         return spot if ok else None
     except Exception as e:
-        logger.warning(f"Touch lab quote logging failed: {e}")
+        logger.warning(f"Touch lab quote logging failed ({label}): {e}")
         return None
 
 
@@ -197,8 +225,8 @@ async def _buy_demo(bar_epoch: int, side: int) -> bool:
                 continue
             barrier = barrier_for(float(sig["signal_price"]), side, pct)
             try:
-                # Expiry must be a trading day: a holiday pushes it a day or two.
-                for extra in (0, 1, 2):
+                # Expiry must be a trading day: a holiday pushes it up to 3 days (Friday holiday -> Monday).
+                for extra in (0, 1, 2, 3):
                     await svc.ws.send({"proposal": 1, "amount": STAKE, "basis": "stake", "currency": "USD",
                                        "underlying_symbol": SYMBOL, "contract_type": "ONETOUCH",
                                        "duration": days + extra, "duration_unit": "d",

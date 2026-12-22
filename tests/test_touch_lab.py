@@ -171,3 +171,28 @@ def test_admin_endpoint():
     db.set_admin(u, True)
     r = client.get("/admin/touch-lab", headers=h)
     assert r.status_code == 200 and r.json()["demo_enabled"] is False
+
+
+def test_daily_snapshot_uses_tick_price_and_shifts_holidays(monkeypatch):
+    """18 Dec 2026: the snapshot's 7-day probe expired on Christmas and was
+    silently dropped. It now takes the price from ticks, and each holiday
+    expiry is retried a day or two later."""
+    seen = []
+    async def spot(): return 3650.0
+    async def fake(reqs):
+        seen.extend(reqs)
+        return [{"proposal": {"ask_price": 10, "payout": 20.0, "spot": 3650.0}} for _ in reqs]
+    monkeypatch.setattr(tl, "_public_spot", spot)
+    monkeypatch.setattr(tl, "_public_proposals", fake)
+    assert asyncio.run(tl._log_quotes(None, 1, None)) == 3650.0
+    assert all(isinstance(alts, list) and [a["duration"] for a in alts] == [alts[0]["duration"] + x for x in (0, 1, 2, 3)]
+               for alts in seen)
+    assert len(db.touch_lab_recent_quotes(100)) == len(tl.QUOTE_GRID)
+
+
+def test_no_price_is_logged_not_silent(monkeypatch, caplog):
+    async def spot(): return None
+    monkeypatch.setattr(tl, "_public_spot", spot)
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(tl._log_quotes(None, 1, None)) is None
+    assert "no gold price" in caplog.text
