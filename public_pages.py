@@ -2,6 +2,7 @@
 
 /privacy         the privacy policy (Play's "Privacy policy" URL)
 /delete-account  how to delete an account (Play's "Delete account" URL)
+/refund-policy   the subscription refund policy (text lives in refund_policy.py)
 
 Keep the policy text in sync with mobile/lib/screens/privacy_policy_screen.dart.
 """
@@ -9,6 +10,8 @@ from html import escape
 
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
+
+from refund_policy import REFUND_POLICY, REFUND_POLICY_DATE, REFUND_POLICY_TITLE
 
 router = APIRouter()
 
@@ -110,6 +113,22 @@ We complete requests within 7 days.</p>
 <h2>What we keep</h2>
 <p>Subscription payment records, and partner commission and payout records, are kept for accounting and legal purposes, with your email removed.
 Your Deriv account and its money are separate from Velau and are not affected.</p>
-<p><a href='/privacy'>Privacy Policy</a></p>
+<p><a href='/privacy'>Privacy Policy</a> · <a href='/refund-policy'>Refund Policy</a></p>
 """
     return _page("Delete your account", body)
+
+
+@router.get("/refund-policy", response_class=HTMLResponse, include_in_schema=False)
+def refund_policy_page():
+    parts = [f"<h1>{escape(REFUND_POLICY_TITLE)}</h1>"
+             f"<p class='muted'>BUILD WITH VICTOR · RC 9065320 · {escape(REFUND_POLICY_DATE)}</p>"]
+    for title, intro, items, outro in REFUND_POLICY:
+        parts.append(f"<h2>{escape(title)}</h2>")
+        if intro:
+            parts.append(f"<p>{escape(intro)}</p>")
+        if items:
+            parts.append("<ul>" + "".join(f"<li>{escape(i)}</li>" for i in items) + "</ul>")
+        if outro:
+            parts.append(f"<p>{escape(outro)}</p>")
+    parts.append("<p><a href='/privacy'>Privacy Policy</a></p>")
+    return _page("Refund Policy", "".join(parts))
