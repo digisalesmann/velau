@@ -65,8 +65,16 @@ GRAN_1D         = 86400
 # are the exact mirror, selling breakdowns in a stacked-down market (added
 # 2026-10-19, backtest/short_side.py). Each side's 4 sleeves risk 1/4 of the
 # per-trade amount each, as backtested.
+# Partial profit (added 2026-12-28): the two tighter-stop sleeves (2 x ATR)
+# also carry a Deriv take-profit at TAKE_PROFIT_R x their risk; the 3 x ATR
+# sleeves keep riding the trend on the trailing stop alone. In the 2011-2026
+# backtest at equal drawdown this was +8.7%/yr vs +7.9% and no worse in any of
+# 2011-15, 2016-20 and 2021-26; break-even stops, earlier targets and
+# trailing from the best price were rejected (memory: return research).
+TAKE_PROFIT_R = 2.0
 SLEEVES = [
-    {"id": f"{p}{lb}x{int(sm)}", "lookback": lb, "stop_mult": sm, "side": side}
+    {"id": f"{p}{lb}x{int(sm)}", "lookback": lb, "stop_mult": sm, "side": side,
+     "take_profit_r": TAKE_PROFIT_R if sm == 2.0 else None}
     for p, side in (("L", 1), ("S", -1))
     for lb in (20, 55)
     for sm in (2.0, 3.0)
@@ -322,8 +330,9 @@ def _note_skip(username: str, bar_epoch: int, reason: str | None, detail: str | 
 
 
 def closed_by(poc: dict) -> str:
-    """Who closed a contract the bot didn't sell: "deriv_stop" (Deriv's
-    stop_loss / stop_out) or "deriv_manual" (the user sold it on Deriv).
+    """Who closed a contract the bot didn't sell: "take_profit" (Deriv's
+    take-profit on a 2 x ATR sleeve), "deriv_stop" (Deriv's stop_loss /
+    stop_out) or "deriv_manual" (the user sold it on Deriv).
 
     From real proposal_open_contract data (2026-12-02, account DOT90277621):
     a Deriv stop-loss close has no "sold" status, an audit_details
@@ -331,6 +340,16 @@ def closed_by(poc: dict) -> str:
     (contracts 20343926319, 20343923259); a sell has status "sold" and no
     contract_end. When unsure, it's "deriv_stop", so a user is never
     wrongly marked as having closed a trade."""
+    lo = poc.get("limit_order") or {}
+    tp = lo.get("take_profit") or {}
+    try:
+        # Closed in profit with a take-profit set: the target was reached.
+        if tp and float(poc.get("profit") or 0) > 0 and (
+                poc.get("status") != "sold"
+                or (tp.get("value") is not None and abs(float(poc.get("exit_spot")) - float(tp["value"])) <= 0.05)):
+            return "take_profit"
+    except (TypeError, ValueError):
+        pass
     if poc.get("status") != "sold":
         return "deriv_stop"
     if (poc.get("audit_details") or {}).get("contract_end"):
@@ -590,7 +609,8 @@ class TrendTrader:
             dist = float(stop_distance(np.array([a_now]), np.array([entry]), s["stop_mult"])[0])
             try:
                 # Plan with the (capped) stop distance expressed as 1 x "ATR".
-                plan = plan_multiplier_trade(sleeve_risk, dist, entry, stop_atr_mult=1.0, rr=None)
+                plan = plan_multiplier_trade(sleeve_risk, dist, entry, stop_atr_mult=1.0,
+                                             rr=s["take_profit_r"])
             except ValueError as e:
                 logger.warning(f"⛔ [{username}] {s['id']} skipped: {e}")
                 skipped.append("stop_too_wide" if "too wide" in str(e) else "low_balance")
@@ -601,7 +621,8 @@ class TrendTrader:
                 continue
             side = s["side"]
             result = await svc.place_order("MULTUP" if side > 0 else "MULTDOWN", plan["stake"],
-                                           multiplier=plan["multiplier"], stop_loss=plan["stop_loss"])
+                                           multiplier=plan["multiplier"], stop_loss=plan["stop_loss"],
+                                           take_profit=plan["take_profit"])
             buy = result.get("buy", {})
             cid = str(buy.get("contract_id"))
             initial_stop = entry - side * dist
@@ -620,13 +641,16 @@ class TrendTrader:
             self._placed_this_cycle += 1
             placed += 1
             logger.info(f"✅ [{username}] {s['id']} {'BUY' if side > 0 else 'SELL'} x{plan['multiplier']} stake=${plan['stake']:.2f} "
-                        f"risk=${plan['stop_loss']:.2f} stop={initial_stop:.2f} | contract={cid}")
+                        f"risk=${plan['stop_loss']:.2f} stop={initial_stop:.2f} "
+                        f"tp={plan['take_profit'] if plan['take_profit'] else 'none'} | contract={cid}")
             try:
                 from core import notifications as notif
                 await asyncio.to_thread(
                     notif.notify_user, username,
                     f"Trade Placed: Gold {'uptrend (buy)' if side > 0 else 'downtrend (sell)'}",
-                    f"XAU/USD  |  Risk ${plan['stop_loss']:.2f}  |  Trailing stop, no fixed target",
+                    f"XAU/USD  |  Risk ${plan['stop_loss']:.2f}  |  "
+                    + (f"Take profit at +${plan['take_profit']:.2f}" if plan["take_profit"]
+                       else "Trailing stop, no fixed target"),
                     {"type": "trade_executed", "direction": "CALL" if side > 0 else "PUT"},
                 )
             except Exception as e:

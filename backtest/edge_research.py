@@ -186,7 +186,8 @@ def f2_ny_breakout(m15, venue, stop_mode, rr, longs_only):
 
 
 def f3_swing_trend(h4, venue, lookback, stop_mult, longs_only, regime_ok=None,
-                   max_stop_pct=None, stop_mode="skip", shorts_only=False, with_exit=False):
+                   max_stop_pct=None, stop_mode="skip", shorts_only=False, with_exit=False,
+                   tp_r=None):
     """4H Donchian breakout: enter when close > prior `lookback`-bar high (or
     < low); initial stop stop_mult x ATR(14, 4H), then an ATR chandelier
     trailing stop at the same multiple; no target, so winners can run for
@@ -194,7 +195,9 @@ def f3_swing_trend(h4, venue, lookback, stop_mult, longs_only, regime_ok=None,
     blocks entries where it's False, e.g. a higher-timeframe trend filter.
     max_stop_pct models Deriv Multipliers' widest representable stop (their
     x50 minimum multiplier stops out at ~2% of price): stop_mode "skip" drops
-    entries whose stop is wider, "cap" narrows the stop and trail to it."""
+    entries whose stop is wider, "cap" narrows the stop and trail to it.
+    tp_r (optional) adds a take-profit tp_r x the initial risk from entry, as
+    the live 2 x ATR sleeves carry (core/trend_strategy.TAKE_PROFIT_R)."""
     c = h4["close"].to_numpy(); a = atr(h4)
     if max_stop_pct and stop_mode == "cap":
         a = np.minimum(a, max_stop_pct * c / stop_mult)
@@ -213,7 +216,8 @@ def f3_swing_trend(h4, venue, lookback, stop_mult, longs_only, regime_ok=None,
             k += 1
             continue
         stop = c[k] - side * risk
-        j, px, why = simulate(h4, k, side, stop, None, k + 6 * 60, trail_atr=a, trail_mult=stop_mult)
+        target = c[k] + side * tp_r * risk if tp_r else None
+        j, px, why = simulate(h4, k, side, stop, target, k + 6 * 60, trail_atr=a, trail_mult=stop_mult)
         r = trade_r(h4, k, j, side, c[k], px, risk, venue)
         # with_exit: also the exit bar's time, for rules that act on when a
         # loss is realised (e.g. a daily loss limit).

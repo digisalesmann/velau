@@ -29,7 +29,10 @@ VENUE = "deriv_mult_noswap"
 # 2015): every other period here is a bull market, so this is the test of
 # whether the trend filter actually stands aside when gold falls.
 er.PERIODS["BEAR"] = ("2011-09-01", "2016-01-01")
-VARIANTS = [dict(lookback=lb, stop_mult=sm, longs_only=True) for lb in (20, 55) for sm in (2.0, 3.0)]
+# The 2 x ATR sleeves carry a take-profit at 2R, as live (core/trend_strategy
+# TAKE_PROFIT_R, added 2026-12-28).
+VARIANTS = [dict(lookback=lb, stop_mult=sm, longs_only=True, tp_r=2.0 if sm == 2.0 else None)
+            for lb in (20, 55) for sm in (2.0, 3.0)]
 N_RANDOM = 300
 SEED = 7
 

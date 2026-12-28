@@ -32,6 +32,7 @@ def _replay_live(h4, d1, sleeve, k0, k1):
     approximated by each bar's low (longs) or high (shorts); the live bot
     checks the spot price every 5 minutes."""
     side = sleeve["side"]
+    tp_r = sleeve.get("take_profit_r")
     o, l, h = h4["open"].to_numpy(), h4["low"].to_numpy(), h4["high"].to_numpy()
     ep = h4["epoch"].to_numpy()
     entries, pos, k = [], None, k0
@@ -43,7 +44,9 @@ def _replay_live(h4, d1, sleeve, k0, k1):
             pos["trail"] = trail
             held = ts.bars_held(h4.iloc[max(0, k - WINDOW):k + 1], pos["entry_ep"])
             hit = (o[k] <= trail or l[k] <= trail) if side > 0 else (o[k] >= trail or h[k] >= trail)
-            if hit or held >= ts.MAX_HOLD_BARS:
+            tgt = pos["target"]
+            took = tgt is not None and ((o[k] >= tgt or h[k] >= tgt) if side > 0 else (o[k] <= tgt or l[k] <= tgt))
+            if hit or took or held >= ts.MAX_HOLD_BARS:
                 pos = None
                 k += 1                               # backtest re-enters from the next bar
                 continue
@@ -53,7 +56,8 @@ def _replay_live(h4, d1, sleeve, k0, k1):
         if ts.regime(d1, int(ep[k])) == side and ts.entry_signal(closed, sleeve["lookback"], side):
             c = float(closed["close"].iloc[-1])
             dist = float(ts.stop_distance(ts.atr(closed)[-1:], np.array([c]), sleeve["stop_mult"])[0])
-            pos = {"entry_ep": int(ep[k]), "initial": c - side * dist, "trail": None}
+            pos = {"entry_ep": int(ep[k]), "initial": c - side * dist, "trail": None,
+                   "target": c + side * tp_r * dist if tp_r else None}
             entries.append(int(ep[k]))
         k += 1
     return entries
@@ -69,7 +73,8 @@ def _backtest_entries(h4, sleeve, k0, k1):
     regime = rf.regime_array(h4, rf.daily_features(), rule)
     trades = er.f3_swing_trend(h4, "deriv_mult_noswap", lookback=sleeve["lookback"],
                                stop_mult=sleeve["stop_mult"], longs_only=not short, shorts_only=short,
-                               regime_ok=regime, max_stop_pct=ts.MAX_STOP_PCT, stop_mode="cap")
+                               regime_ok=regime, max_stop_pct=ts.MAX_STOP_PCT, stop_mode="cap",
+                               tp_r=sleeve.get("take_profit_r"))
     lo, hi = h4["t"].iloc[k0], h4["t"].iloc[k1 - 1]
     return [int(pd.Timestamp(t).timestamp()) for t, _ in trades if lo <= t <= hi]
 

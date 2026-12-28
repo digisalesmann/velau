@@ -165,8 +165,12 @@ def test_breakout_in_uptrend_opens_all_sleeves():
     sleeve_risk = round(1000.0 * 0.01 / ts.SLEEVES_PER_SIDE, 2)       # 1% of the $1,000 balance
     assert len(FakeDeriv.orders) == ts.SLEEVES_PER_SIDE
     for o in FakeDeriv.orders:
-        assert o["type"] == "MULTUP" and o["take_profit"] is None
+        assert o["type"] == "MULTUP"
         assert o["stop_loss"] == sleeve_risk
+    # The 2 x ATR sleeves (in SLEEVES order) carry a take-profit at 2R; 3 x ATR ride the trail.
+    tps = [o["take_profit"] for o in FakeDeriv.orders]
+    longs = [s for s in ts.SLEEVES if s["side"] > 0]
+    assert tps == [round(sleeve_risk * ts.TAKE_PROFIT_R, 2) if s["stop_mult"] == 2.0 else None for s in longs]
     assert len(db.rows) == ts.SLEEVES_PER_SIDE
     assert strat.signals[0][0] == "BUY"
 
@@ -222,7 +226,8 @@ def test_breakdown_in_downtrend_opens_short_sleeves():
     trader, strat, db = _setup(_h4_frame(breakout=False, breakdown=True), uptrend=False)
     asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
     assert len(FakeDeriv.orders) == ts.SLEEVES_PER_SIDE
-    assert all(o["type"] == "MULTDOWN" and o["take_profit"] is None for o in FakeDeriv.orders)
+    assert all(o["type"] == "MULTDOWN" for o in FakeDeriv.orders)
+    assert sum(o["take_profit"] is not None for o in FakeDeriv.orders) == 2
     assert all(r["sleeve"].startswith("S") for r in db.rows.values())
     # A short's stop sits ABOVE entry.
     assert all(r["initial_stop"] > r["entry_price"] for r in db.rows.values())
@@ -526,3 +531,25 @@ def test_user_close_on_deriv_is_recorded_and_settled():
     asyncio.run(trader.run_cycle(FakeDeriv(), [USER]))
     assert cid not in FakeDeriv.sold
     assert db.rows[cid]["exit_reason"] == "deriv_manual" and (cid, 4.10, "alice") in strat.settled
+
+
+def test_closed_by_take_profit():
+    """Deriv closed a 2 x ATR sleeve at its take-profit: in profit, with a
+    take_profit set, at its level (or without a "sold" status)."""
+    poc = {"status": "won", "profit": 30.5, "exit_spot": 3550.0,
+           "limit_order": {"take_profit": {"order_amount": 30.0, "value": 3550.0},
+                           "stop_loss": {"order_amount": -15.0, "value": 3623.0}}}
+    assert ts.closed_by(poc) == "take_profit"
+    sold_at_tp = {**poc, "status": "sold"}
+    assert ts.closed_by(sold_at_tp) == "take_profit"
+    # Sold by the user on Deriv in profit, away from the target: still the user's close.
+    by_hand = {**poc, "status": "sold", "exit_spot": 3580.0}
+    assert ts.closed_by(by_hand) == "deriv_manual"
+    # A take-profit is never claimed on a loss.
+    assert ts.closed_by({**poc, "profit": -15.0}) != "take_profit"
+
+
+def test_take_profit_sleeves():
+    assert ts.TAKE_PROFIT_R == 2.0
+    assert {s["id"] for s in ts.SLEEVES if s["take_profit_r"]} == {"L20x2", "L55x2", "S20x2", "S55x2"}
+
