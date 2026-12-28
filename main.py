@@ -1104,6 +1104,31 @@ def _bot_trades(trades: list, bot_ids: set[str]) -> list:
     return out
 
 
+def _daily_performance(trades: list) -> list:
+    """Every bot trade (not just the listed ones) rolled up per UTC close day
+    and strategy, for the app's P&L screen: it works out any period's net
+    result, equity curve, months, average win vs loss and drop from peak from
+    these, so nothing is left out of a period because the list is capped."""
+    days: dict[tuple, dict] = {}
+    for t in trades:
+        ts = int(t.get("sell_time") or t.get("time") or 0)
+        if not ts:
+            continue
+        d = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        pnl = float(t.get("pnl", 0) or 0)
+        e = days.setdefault((d, t.get("strategy", "trend")),
+                            {"n": 0, "wins": 0, "gross_win": 0.0, "gross_loss": 0.0})
+        e["n"] += 1
+        if pnl > 0:
+            e["wins"] += 1
+            e["gross_win"] += pnl
+        else:
+            e["gross_loss"] += pnl
+    return [{"d": d, "s": s, "n": e["n"], "wins": e["wins"],
+             "gross_win": round(e["gross_win"], 2), "gross_loss": round(e["gross_loss"], 2)}
+            for (d, s), e in sorted(days.items())]
+
+
 def _history_payload(trades: list) -> dict:
     """The list (most recent HISTORY_LIST_LIMIT) plus an exact all-time
     summary, so the app's Trades / Win Rate / P&L never depend on how much of
@@ -1111,6 +1136,7 @@ def _history_payload(trades: list) -> dict:
     wins = sum(1 for t in trades if float(t.get("pnl", 0)) > 0)
     return {
         "history": trades[:HISTORY_LIST_LIMIT],
+        "daily": _daily_performance(trades),
         "summary": {
             "total_trades": len(trades),
             "wins": wins,

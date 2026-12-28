@@ -3,6 +3,7 @@
 /privacy         the privacy policy (Play's "Privacy policy" URL)
 /delete-account  how to delete an account (Play's "Delete account" URL)
 /refund-policy   the subscription refund policy (text lives in refund_policy.py)
+/track-record    live and backtest results of the strategy (data: track_record.py)
 
 Keep the policy text in sync with mobile/lib/screens/privacy_policy_screen.dart.
 """
@@ -132,3 +133,121 @@ def refund_policy_page():
             parts.append(f"<p>{escape(outro)}</p>")
     parts.append("<p><a href='/privacy'>Privacy Policy</a></p>")
     return _page("Refund Policy", "".join(parts))
+
+
+# ── Track record ───────────────────────────────────────────────────────────────
+# Live and backtest results of the trend strategy (data and rules: track_record.py).
+
+_TR_STYLE = """
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin:14px 0; }
+.tile { border:1px solid rgba(128,128,128,.25); border-radius:12px; padding:12px 14px; }
+.tile b { display:block; font-size:22px; line-height:1.25; margin-bottom:2px; } .tile > span { color:var(--muted); font-size:13px; }
+.up { color:#1f9d55; } .down { color:#d64545; }
+table { width:100%; border-collapse:collapse; font-size:14px; margin:10px 0; }
+td, th { padding:6px 8px; border-bottom:1px solid rgba(128,128,128,.18); text-align:left; }
+td.n, th.n { text-align:right; font-variant-numeric:tabular-nums; }
+.bar { display:inline-block; height:8px; border-radius:4px; vertical-align:middle; }
+.badge { display:inline-block; font-size:12px; padding:2px 8px; border-radius:99px;
+         border:1px solid rgba(128,128,128,.35); color:var(--muted); margin-left:6px; vertical-align:middle; }
+.note { border-left:3px solid var(--accent); padding:4px 12px; margin:16px 0; }
+svg { width:100%; height:auto; display:block; margin:10px 0; }
+"""
+
+
+def _pct(v: float, dp: int = 1) -> str:
+    v = round(v, dp) + 0.0          # no "-0.0%"
+    cls = "up" if v > 0 else "down" if v < 0 else ""
+    sign = "+" if v > 0 else ""
+    return f"<span class='{cls}'>{sign}{v:.{dp}f}%</span>"
+
+
+def _month_name(m: str) -> str:
+    from datetime import datetime
+    return datetime.strptime(m, "%Y-%m").strftime("%b %Y")
+
+
+def _curve_svg(curve: list[dict]) -> str:
+    """Growth of the account (%), month by month, as a plain SVG line."""
+    if len(curve) < 2:
+        return ""
+    w, h, pad = 700, 200, 6
+    vals = [0.0] + [c["v"] for c in curve]
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1.0
+    pts = [(pad + i * (w - 2 * pad) / (len(vals) - 1), pad + (hi - v) * (h - 2 * pad) / span)
+           for i, v in enumerate(vals)]
+    line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    zero = pad + hi * (h - 2 * pad) / span
+    return (f"<svg viewBox='0 0 {w} {h}' role='img' aria-label='Account growth, month by month'>"
+            f"<line x1='0' x2='{w}' y1='{zero:.1f}' y2='{zero:.1f}' stroke='currentColor' stroke-opacity='.2' stroke-dasharray='4 4'/>"
+            f"<polyline points='{line}' fill='none' stroke='#1f9d55' stroke-width='2.5' stroke-linejoin='round'/></svg>")
+
+
+@router.get("/track-record.json", include_in_schema=False)
+def track_record_json():
+    import track_record
+    return track_record.get()
+
+
+@router.get("/track-record", response_class=HTMLResponse, include_in_schema=False)
+def track_record_page():
+    import track_record
+    tr = track_record.get()
+    live, bt = tr["live"], tr["backtest"]
+    p = [f"<style>{_TR_STYLE}</style><h1>Velau track record</h1>"
+         f"<p class='muted'>Gold (XAU/USD) trend strategy on Deriv Multipliers · updated {escape(tr['updated'])}</p>"
+         "<p>Every result is here, including the losing months. All figures are % of an account "
+         f"at the default {tr['risk_pct']:g}% risk per signal, after Deriv's commission.</p>"]
+
+    p.append(f"<h2>Live results <span class='badge'>since {_month_name(live['from'][:7])}</span></h2>")
+    if live["signals"]:
+        p.append("<div class='tiles'>"
+                 f"<div class='tile'><b>{_pct(live['total_pct'])}</b><span>Total since going live</span></div>"
+                 f"<div class='tile'><b>{live['wins']} of {live['signals']}</b><span>Signals that made money</span></div>"
+                 f"<div class='tile'><b>{_pct(live['avg_win_pct'], 2)} / {_pct(live['avg_loss_pct'], 2)}</b><span>Average win / average loss</span></div>"
+                 f"<div class='tile'><b>{_pct(live['worst_drop_pct'])}</b><span>Worst drop from a high</span></div>"
+                 "</div>")
+        p.append("<table><tr><th>Month</th><th class='n'>Result</th></tr>"
+                 + "".join(f"<tr><td>{_month_name(m)}</td><td class='n'>{_pct(r, 2)}</td></tr>"
+                           for m, r in reversed(list(live["monthly"].items())))
+                 + "</table>")
+        p.append("<h3>Latest signals</h3><table><tr><th>Closed</th><th>Side</th><th class='n'>Result</th></tr>"
+                 + "".join(f"<tr><td>{escape(s['closed'])}</td><td>{'Buy' if s['side'] == 'long' else 'Sell'}</td>"
+                           f"<td class='n'>{_pct(s['result_pct'], 2)}</td></tr>" for s in live["recent"])
+                 + "</table>")
+        if live["open_signals"]:
+            p.append(f"<p class='muted'>{live['open_signals']} signal{'s are' if live['open_signals'] != 1 else ' is'} still open and will be added when closed.</p>")
+        p.append("<p class='muted'>A signal is one entry the bot takes on every account at once. Its result combines all "
+                 "accounts that took it, demo and real, weighted by the amount risked, so no single account is shown. "
+                 "Trades a user closed by hand are left out, because the bot didn't choose those exits.</p>")
+    else:
+        p.append("<p>No closed live signals yet.</p>")
+
+    p.append(f"<h2>Backtest <span class='badge'>simulated</span></h2>"
+             f"<p>The same rules run on gold's price history from {_month_name(bt['from'])} to {_month_name(bt['to'])}, "
+             "compounding, with the 3% daily loss limit.</p>")
+    p.append("<div class='tiles'>"
+             f"<div class='tile'><b>{_pct(bt['per_year_pct'])}</b><span>Average per year</span></div>"
+             f"<div class='tile'><b>{_pct(bt['worst_drop_pct'])}</b><span>Worst drop from a high</span></div>"
+             f"<div class='tile'><b>{bt['losing_years']} of {len(bt['yearly'])}</b><span>Years that lost money</span></div>"
+             f"<div class='tile'><b>{bt['win_rate_pct']:g}%</b><span>Trades that won</span></div>"
+             "</div>")
+    p.append(_curve_svg(bt["curve"]))
+    top = max(abs(v) for v in bt["yearly"].values()) or 1
+    p.append("<table><tr><th>Year</th><th style='width:45%'></th><th class='n'>Result</th></tr>"
+             + "".join(f"<tr><td>{y}{' (to ' + _month_name(bt['to'])[:3] + ')' if y == bt['to'][:4] else ''}</td>"
+                       f"<td><span class='bar' style='width:{abs(v) / top * 100:.0f}%;"
+                       f"background:{'#1f9d55' if v >= 0 else '#d64545'}'></span></td>"
+                       f"<td class='n'>{_pct(v)}</td></tr>" for y, v in bt["yearly"].items())
+             + "</table>")
+    p.append("<div class='note'><b>Why fewer than half the trades win.</b> This is a trend strategy: it cuts losing "
+             "trades small and lets winners run, so most losses are small and the money comes from fewer, bigger wins. "
+             "Losing weeks and months are a normal part of how it works.</div>")
+    p.append("<h2>Please read</h2><ul>"
+             "<li>Backtest results are simulated. They were not earned by real accounts and can't fully reflect real "
+             "trading, such as price gaps, delays or changes in Deriv's conditions.</li>"
+             "<li>Past results, live or simulated, don't promise future results. You can lose money, including in "
+             "losing months or years like the ones above.</li>"
+             "<li>Your own results depend on your risk setting, your balance and when you start.</li>"
+             "</ul><p><a href='/refund-policy'>Refund Policy</a> · <a href='/privacy'>Privacy Policy</a></p>")
+    return _page("Track record", "".join(p))
