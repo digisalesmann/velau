@@ -1,5 +1,6 @@
-# The app's stats count only the bot's own trades, lifetime, labelled by
-# strategy (main._bot_trades / main._history_payload).
+# The app's stats count only the bot's own trend-strategy trades, lifetime
+# (main._bot_trades / main._history_payload). The 15-minute experiment's
+# Rise/Fall contracts are left out.
 
 import os
 
@@ -14,10 +15,19 @@ TRADES = [
 ]
 
 
-def test_only_bot_trades_counted_and_labelled():
+def test_only_bot_trend_trades_counted():
     bot = main._bot_trades(TRADES, {"1", "2"})
-    assert [t["contract_id"] for t in bot] == ["1", "2"]
-    assert [t["strategy"] for t in bot] == ["15min_retired", "trend"]
+    assert [t["contract_id"] for t in bot] == ["2"]          # 1: 15-min experiment, 3: manual
+    assert [t["strategy"] for t in bot] == ["trend"]
+
+
+def test_position_details_attached(monkeypatch):
+    rows = [{"contract_id": "2", "sleeve": "S20x2", "entry_price": 2650.5, "risk": 12.5,
+             "multiplier": 100, "exit_reason": "take_profit"}]
+    monkeypatch.setattr(main.db, "fetchall", lambda *a: rows)
+    out = main._with_position_details([TRADES[1], {"contract_id": "9", "pnl": 1.0}], "u")
+    assert out[0]["side"] == "short" and out[0]["exit_reason"] == "take_profit" and out[0]["risk"] == 12.5
+    assert "side" not in out[1]
 
 
 def test_summary_is_exact_even_when_list_is_truncated():

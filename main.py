@@ -1090,17 +1090,29 @@ HISTORY_LIST_LIMIT = 300
 
 
 def _bot_trades(trades: list, bot_ids: set[str]) -> list:
-    """The account's closed trades that the bot placed, each labelled with
-    the strategy that placed it. Stats are lifetime and never reset when the
-    strategy changes; the label shows which strategy each trade came from.
-    15-minute Rise/Fall contracts (CALL/PUT) were the confluence strategy,
-    retired 2026-10-17; Multipliers are the 4H trend strategy."""
+    """The account's closed trades that the bot placed with the 4H trend
+    strategy (Multipliers). 15-minute Rise/Fall contracts (CALL/PUT) came from
+    the confluence strategy, an experiment that was never officially run live
+    and was retired 2026-10-17, so they're left out of every stat and list."""
+    return [{**t, "strategy": "trend"} for t in trades
+            if str(t.get("contract_id")) in bot_ids and t.get("contract_type") == "MULTIPLIER"]
+
+
+def _with_position_details(trades: list, username: str) -> list:
+    """Adds the bot's own record of each trade (trend_positions) for the
+    app's trade details: entry price, amount risked, multiplier, side and
+    what closed it. Trades without a record are returned unchanged."""
+    rows = db.fetchall("SELECT contract_id, sleeve, entry_price, risk, multiplier, exit_reason "
+                       "FROM trend_positions WHERE username = ?", (username,))
+    by_id = {str(r["contract_id"]): r for r in rows}
     out = []
     for t in trades:
-        if str(t.get("contract_id")) not in bot_ids:
-            continue
-        retired = t.get("contract_type") != "MULTIPLIER"
-        out.append({**t, "strategy": "15min_retired" if retired else "trend"})
+        r = by_id.get(str(t.get("contract_id")))
+        if r:
+            t = {**t, "entry_price": r["entry_price"], "risk": r["risk"],
+                 "multiplier": r["multiplier"], "exit_reason": r["exit_reason"],
+                 "side": "short" if str(r["sleeve"]).startswith("S") else "long"}
+        out.append(t)
     return out
 
 
@@ -1157,6 +1169,7 @@ async def _fetch_history(username: str, token: str, account_type: str) -> dict:
         await service.close()
     bot_ids = await asyncio.to_thread(db.get_bot_contract_ids, username)
     bot = _bot_trades(all_trades, bot_ids)
+    bot = await asyncio.to_thread(_with_position_details, bot, username)
     logger.info(f"History [{username}]: {len(bot)} bot trades of {len(all_trades)} on the account")
     return _history_payload(bot)
 
