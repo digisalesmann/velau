@@ -52,14 +52,32 @@ _MACRO = {
 }
 
 
+# Stock-picking listicles mention rates or the Fed but aren't about gold.
+_STOCK_PICKS = re.compile(r"\b(stocks?|reits?|shares|price target|higher target|etf picks)\b")
+
+
 def classify(article: dict) -> str | None:
     """'gold', 'macro' or None (not relevant enough to show)."""
-    text = f"{article.get('title') or ''}. {article.get('description') or ''}".lower()
-    if _GOLD.search(text) or _GOLD_CONTEXT.search(text):
+    title = (article.get("title") or "").lower()
+    text = f"{title}. {(article.get('description') or '').lower()}"
+    gold_in_title = re.search(r"\b(gold|bullion|xau)", title) is not None
+    if _GOLD.search(title) or _GOLD_CONTEXT.search(title):
         return "gold"
+    # Gold named in the headline, with the context in the summary.
+    if gold_in_title and (_GOLD.search(text) or _GOLD_CONTEXT.search(text)):
+        return "gold"
+    if _STOCK_PICKS.search(title):
+        return None
     if sum(1 for rx in _MACRO.values() if rx.search(text)) >= 2:
         return "macro"
     return None
+
+
+def _dedupe_key(title: str) -> str:
+    """First five words, so syndicated variants ("Today's Gold Rate in India
+    December 27: ..." for each list of cities) collapse into one story."""
+    words = re.sub(r"[^a-z0-9 ]+", "", title.lower().replace("'", "").replace("’", "")).split()
+    return " ".join(words[:5])
 
 
 def filter_relevant(raw_articles: list) -> list:
@@ -69,7 +87,7 @@ def filter_relevant(raw_articles: list) -> list:
         title = (a.get("title") or "").strip()
         if not title or "[Removed]" in title:
             continue
-        key = re.sub(r"\W+", " ", title.lower()).strip()
+        key = _dedupe_key(title)
         if key in seen:
             continue
         topic = classify(a)
