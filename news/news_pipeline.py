@@ -8,6 +8,7 @@ but falls back gracefully to no-blackout when FF is unreachable.
 Future: replace FF with investing.com scraping or a paid calendar API.
 """
 import os
+import re
 import logging
 import requests
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
@@ -16,12 +17,69 @@ logger = logging.getLogger("NewsPipeline")
 
 NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
 
-# Targeted query — covers all macro drivers of XAU/USD
+# NewsAPI only treats double quotes as phrases (single quotes were ignored, so
+# 'Federal Reserve' matched "Federal" OR "Reserve" anywhere in an article), and
+# by default it searches the full body. Phrases + title/description only keep
+# it to stories that are actually about gold or its macro drivers.
 XAU_QUERY = (
-    "(Gold OR XAU OR 'Federal Reserve' OR 'interest rates' "
-    "OR Inflation OR CPI OR 'US Dollar' OR DXY OR 'safe haven' "
-    "OR geopolitical OR 'Jerome Powell')"
+    '"gold price" OR "gold prices" OR "spot gold" OR "gold futures" OR XAU OR XAUUSD '
+    'OR bullion OR "precious metals" OR "Federal Reserve" OR FOMC OR "rate cut" '
+    'OR "rate hike" OR "Treasury yields" OR "US dollar" OR "dollar index" '
+    'OR "US inflation" OR "consumer price index"'
 )
+MAX_ARTICLES = 25
+
+# The query narrows the feed; this decides what is shown. A story counts if it
+# is about gold itself, or clearly about the US rates and dollar story that
+# moves gold (two different macro terms, so a passing mention isn't enough).
+_GOLD = re.compile(
+    r"\b(xau(usd)?|bullion|precious metals?|spot gold|gold (price|prices|futures|market|rate|etfs?|reserves|demand|bugs?)"
+    r"|gold (rall\w*|surg\w*|jump\w*|climb\w*|ris\w*|gain\w*|slip\w*|fall\w*|drop\w*|eas\w*|hit\w*|tumbl\w*|slump\w*|edg\w*|steady|holds?)"
+    r"|(price of|ounce of|buy|buying|sell|selling|holds?|holding) gold)\b"
+)
+_GOLD_CONTEXT = re.compile(
+    r"\bgold\b.*\b(ounce|oz|safe[- ]haven|fed|dollar|yields?|inflation|central banks?|record high|all-time high|investors?|traders?|silver|commodit\w*)\b"
+    r"|\b(ounce|oz|safe[- ]haven|fed|dollar|yields?|inflation|central banks?|record high|all-time high|investors?|traders?|silver|commodit\w*)\b.*\bgold\b"
+)
+_MACRO = {
+    "fed":       re.compile(r"\b(federal reserve|fomc|fed)\b"),
+    "rates":     re.compile(r"\b(interest rates?|rate (cut|cuts|hike|hikes|decision)|basis points?)\b"),
+    "dollar":    re.compile(r"\b(us dollar|u\.s\. dollar|dollar index|dxy|greenback)\b"),
+    "yields":    re.compile(r"\b(treasury yields?|bond yields?|10-year)\b"),
+    "inflation": re.compile(r"\b(inflation|cpi|consumer price index|pce)\b"),
+    "jobs":      re.compile(r"\b(nonfarm payrolls?|jobs report|unemployment rate)\b"),
+    "chair":     re.compile(r"\b(powell|warsh)\b"),
+}
+
+
+def classify(article: dict) -> str | None:
+    """'gold', 'macro' or None (not relevant enough to show)."""
+    text = f"{article.get('title') or ''}. {article.get('description') or ''}".lower()
+    if _GOLD.search(text) or _GOLD_CONTEXT.search(text):
+        return "gold"
+    if sum(1 for rx in _MACRO.values() if rx.search(text)) >= 2:
+        return "macro"
+    return None
+
+
+def filter_relevant(raw_articles: list) -> list:
+    """Relevant, de-duplicated stories, newest first, gold ones tagged."""
+    seen, out = set(), []
+    for a in raw_articles:
+        title = (a.get("title") or "").strip()
+        if not title or "[Removed]" in title:
+            continue
+        key = re.sub(r"\W+", " ", title.lower()).strip()
+        if key in seen:
+            continue
+        topic = classify(a)
+        if topic is None:
+            continue
+        seen.add(key)
+        a["topic"] = topic
+        out.append(a)
+    out.sort(key=lambda a: a.get("publishedAt") or "", reverse=True)
+    return out[:MAX_ARTICLES]
 
 
 def get_news_and_sentiment() -> tuple[list, dict]:
@@ -50,16 +108,17 @@ def get_news_and_sentiment() -> tuple[list, dict]:
                 "https://newsapi.org/v2/everything",
                 params={
                     "q":        XAU_QUERY,
+                    "searchIn": "title,description",
                     "language": "en",
                     "sortBy":   "publishedAt",
-                    "pageSize": 30,
+                    "pageSize": 100,
                     "apiKey":   NEWS_API_KEY,
                 },
                 timeout=10,
             )
             data = resp.json()
             if data.get("status") == "ok":
-                raw_articles = data.get("articles", [])[:25]
+                raw_articles = filter_relevant(data.get("articles", []))
             else:
                 logger.warning(f"NewsAPI: {data.get('message', 'unknown error')}")
         except Exception as e:

@@ -25,6 +25,7 @@ def fb(monkeypatch):
     calls = []
     monkeypatch.setattr(user_models, "set_firebase_password",
                         lambda email, pw, email_verified=False: calls.append((email, pw, email_verified)))
+    monkeypatch.setattr(user_models, "firebase_password_ok", lambda email, pw: False)
     user_models.reset_password_limiter._hits.clear()
     user_models.change_password_limiter._hits.clear()
     return calls
@@ -83,6 +84,35 @@ def test_change_password_updates_firebase(fb):
     assert client.post("/auth/change-password", json={"current_password": "wrong",
                                                       "new_password": "another88"}, headers=h).status_code == 401
     assert len(fb) == 1
+
+
+def test_change_password_accepts_the_firebase_password(fb, monkeypatch):
+    # Accounts made by Firebase sign-in store a random hash here; the password
+    # the user knows is their Firebase one.
+    u = _user(pw="random-hash-nobody-knows")
+    monkeypatch.setattr(user_models, "firebase_password_ok",
+                        lambda email, pw: email == u and pw == "firebasepw1")
+    h = {"Authorization": f"Bearer {create_access_token({'sub': u})}"}
+    assert client.post("/auth/change-password", json={"current_password": "nope",
+                                                      "new_password": "brandnew77"}, headers=h).status_code == 401
+    r = client.post("/auth/change-password", json={"current_password": "firebasepw1",
+                                                   "new_password": "brandnew77"}, headers=h)
+    assert r.status_code == 200, r.text
+    assert fb == [(u, "brandnew77", False)]
+    assert verify_password("brandnew77", db.get_user(u)["hashed_password"])
+
+
+def test_firebase_password_ok_matches_email(monkeypatch):
+    class R:
+        def __init__(self, ok, body): self.ok, self._b = ok, body
+        def json(self): return self._b
+    import requests
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R(True, {"email": "A@x.com"}))
+    assert user_models.firebase_password_ok("a@x.com", "pw")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R(True, {"email": "other@x.com"}))
+    assert not user_models.firebase_password_ok("a@x.com", "pw")
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R(False, {"error": {"message": "INVALID_LOGIN_CREDENTIALS"}}))
+    assert not user_models.firebase_password_ok("a@x.com", "pw")
 
 
 def test_firebase_account_created_when_missing(monkeypatch):

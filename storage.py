@@ -49,6 +49,22 @@ def upload_avatar(username: str, image_bytes: bytes, content_type: str = "image/
     return f"{supabase_url}/storage/v1/object/public/{_BUCKET}/{path}"
 
 
+def delete_avatar(username: str) -> None:
+    """Removes the user's avatar file (either extension) from storage."""
+    supabase_url = os.getenv("SUPABASE_URL", "")
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not supabase_url or not service_key:
+        return
+    resp = requests.delete(
+        f"{supabase_url}/storage/v1/object/{_BUCKET}",
+        headers={"Authorization": f"Bearer {service_key}", "apikey": service_key},
+        json={"prefixes": [f"{username}.jpg", f"{username}.png"]},
+        timeout=20,
+    )
+    if resp.status_code not in (200, 204):
+        raise RuntimeError(f"Avatar delete failed: {resp.status_code}")
+
+
 # ── Payment proof uploads ────────────────────────────────────────────────────
 # Separate PRIVATE bucket, unlike avatars — proof screenshots can contain bank
 # account numbers, so there is no public URL for these. Create the bucket once

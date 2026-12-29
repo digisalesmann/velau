@@ -1089,7 +1089,7 @@ def update_display_name(username: str, display_name: str):
         (display_name, username),
     )
 
-def update_avatar_url(username: str, avatar_url: str):
+def update_avatar_url(username: str, avatar_url: str | None):
     execute(
         "UPDATE users SET avatar_url = ? WHERE username = ?",
         (avatar_url, username),

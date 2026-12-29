@@ -250,13 +250,41 @@ def change_password(req: ChangePasswordRequest, user: User = Depends(get_current
 
     if len(req.new_password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
-    if not verify_password(req.current_password, user.hashed_password):
+    # Accounts made by Firebase sign-in (/auth/firebase) store a random hash
+    # here, and the password people actually know is their Firebase one, so
+    # check that too before refusing.
+    if not (verify_password(req.current_password, user.hashed_password)
+            or firebase_password_ok(user.username, req.current_password)):
         raise HTTPException(status_code=401, detail="Current password is incorrect.")
 
     _sync_firebase_password(user.username, req.new_password)
     db.set_password(user.username, get_password_hash(req.new_password))
     change_password_limiter.reset(user.username.lower())
     return {"ok": True}
+
+
+# Firebase web app "Velau Web" (project velau-87edd). Public by design: it
+# identifies the project, and access is controlled by Firebase Auth.
+FIREBASE_WEB_API_KEY = os.getenv("FIREBASE_WEB_API_KEY", "AIzaSyBfKoms2ZKTmlDEnjZTVaqw6xsUz_VzMo8")
+
+
+def firebase_password_ok(email: str, password: str) -> bool:
+    """True if this is the account's Firebase password (what the app signs in
+    with). False for a wrong password, a Google-only account with no
+    password, or if Firebase can't be reached."""
+    import requests
+    try:
+        r = requests.post(
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
+            params={"key": FIREBASE_WEB_API_KEY},
+            json={"email": email, "password": password, "returnSecureToken": False},
+            timeout=10,
+        )
+        body = r.json()
+    except Exception as e:
+        logger.warning(f"Firebase password check failed for {email}: {e}")
+        return False
+    return r.ok and str(body.get("email", "")).lower() == email.lower()
 
 
 def set_firebase_password(email: str, password: str, email_verified: bool = False):

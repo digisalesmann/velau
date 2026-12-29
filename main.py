@@ -810,8 +810,23 @@ async def upload_avatar(req: AvatarUploadRequest, user=Depends(get_current_user)
         logger.warning(f"Avatar upload failed for {user.username}: {e}")
         raise HTTPException(status_code=502, detail="Avatar upload failed. Please try again.")
 
+    # The file path never changes between uploads, so a version tag makes the
+    # app fetch the new photo instead of showing its cached copy.
+    avatar_url = f"{avatar_url}?v={int(time.time())}"
     (await asyncio.to_thread(db.update_avatar_url, user.username, avatar_url))
     return {"avatar_url": avatar_url}
+
+
+@app.delete("/account/avatar")
+async def remove_avatar(user=Depends(get_current_user)):
+    """Back to the illustrated avatar. The stored file is removed too; if that
+    fails the photo is still unlinked from the account, which is what counts."""
+    (await asyncio.to_thread(db.update_avatar_url, user.username, None))
+    try:
+        await asyncio.to_thread(storage.delete_avatar, user.username)
+    except Exception as e:
+        logger.warning(f"Avatar file delete failed for {user.username}: {e}")
+    return {"avatar_url": None}
 
 
 _TRADING_EXPERIENCE = {"new", "some_experience", "experienced"}
