@@ -95,10 +95,10 @@ def delete_account_page():
 <ol>
   <li>Open Velau and sign in.</li>
   <li>Go to <b>Account</b>, then tap <b>Delete Account</b>.</li>
-  <li>Type <b>DELETE</b> to confirm.</li>
+  <li>Confirm it's you (password or Google sign-in, plus your authenticator code if two-factor sign-in is on), then slide to delete.</li>
 </ol>
-<p>If the bot has trades open on your account, deletion waits until they close.
-You can also close them yourself on Deriv first.</p>
+<p>You can't delete your account while the bot has trades open. Wait for them to close,
+or close them yourself in the app or on Deriv, then try again.</p>
 <h2>By email</h2>
 <p>If you can't open the app, email <a href='mailto:{CONTACT}?subject=Delete%20my%20Velau%20account'>{CONTACT}</a>
 from the email address you registered with and ask us to delete your account.
