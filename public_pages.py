@@ -26,7 +26,7 @@ _POLICY = [
         "Trading data: signals generated, trades placed, contract outcomes, and profit/loss history associated with your account.",
         "Device & push data: your Firebase Cloud Messaging token, used to deliver trade and account notifications.",
         "Payment data: for subscription payments, the payment method you chose, transaction references, and the payment screenshot you upload as proof. We do not collect card numbers.",
-        "Usage & diagnostic data: app version, device type, crash logs, and general usage patterns to help us fix bugs and improve the service.",
+        "Usage & diagnostic data: app version, device type, crash logs, and which steps of the app you complete (for example finishing sign-up, viewing plans or connecting Deriv), recorded with a random ID created when you install the app and kept for up to 180 days. We use this to fix bugs and improve the service. We collect it ourselves: no third-party analytics service receives it.",
         "Support conversations: the messages and screenshots you send us from Help & Support, together with your app version, device type and a summary of your account settings (plan, bot on or off, risk settings, open positions) so we can help without asking twice.",
         "Partner programme (only if you apply): your full name, phone number, how you plan to share Velau, and the bank account or USDT wallet where you want commission paid.",
         "Referrals: if you sign up with a partner's referral code or link, we record which partner referred you. When you install from a partner's link, the app reads the referral code that Google Play passes along.",

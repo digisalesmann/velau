@@ -194,6 +194,8 @@ import partners
 app.include_router(partners.router)
 import pricing_admin
 app.include_router(pricing_admin.router)
+import analytics
+app.include_router(analytics.router)
 
 
 @app.middleware("http")

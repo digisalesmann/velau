@@ -2648,7 +2648,7 @@ def admin_list_partners() -> list[dict]:
 _USER_TABLES = ("fcm_tokens", "user_risk_state", "password_resets",
                 "trend_positions", "trend_entry_skips", "trend_account_snapshots",
                 "subscription_cover_awards", "support_messages", "support_tickets",
-                "trade_results", "signals")
+                "trade_results", "signals", "app_events")
 
 def delete_user_account(username: str):
     """Delete a user and all their personal data in one transaction.
