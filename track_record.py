@@ -121,6 +121,8 @@ def _live(rows: list[dict], open_rows: list[dict]) -> dict:
         "open_signals": len(open_signals),
         "monthly": monthly,
         "recent": [{k: v for k, v in s.items() if k != "closed_epoch"} for s in reversed(sigs[-20:])],
+        # Every closed signal, oldest first: the website's monthly reports group these by closing month.
+        "history": [{k: v for k, v in s.items() if k != "closed_epoch"} for s in sigs],
         **({k: v for k, v in _stats(monthly).items() if k not in ("yearly", "losing_years", "per_year_pct")} if monthly else {}),
         "worst_drop_pct": round(-worst * 100, 2) + 0.0,
     }
